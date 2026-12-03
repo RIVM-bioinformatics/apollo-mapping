@@ -55,7 +55,6 @@ rule mason_genome:
     output:
         SIMULATED_GENOME_FNAME
     params:
-        length_genome=SIMULATED_GENOME_NT_SIZE,
         length_scaf=SIMULATED_GENOME_SCAF_SIZE,
     log:
         OUT + "/log/simulated/" + rule_name + ".log"
