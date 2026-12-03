@@ -178,8 +178,8 @@ rule copy_reference_species_genomes:
     input:
         lambda wildcards: PATH_TO_REFERENCES + "/" + wildcards.reference_species_basename
     output:
-        fa = OUT + "/reference/species/{reference_species_basename, [^/]+\.(?:fa|fasta|fna)}",
-        yaml = OUT + "/reference/species/{reference_species_basename, [^/]+\.(?:fa|fasta|fna)}.accessions.yaml",
+        fa = OUT + r"/reference/species/{reference_species_basename, [^/]+\.(?:fa|fasta|fna)}",
+        yaml = OUT + r"/reference/species/{reference_species_basename, [^/]+\.(?:fa|fasta|fna)}.accessions.yaml",
     params:
         # Custom metadata flags to whitelist missing conda/container for check_rule_environments validation function
         conda_not_needed=True,
@@ -226,8 +226,8 @@ rule copy_reference_strain_genomes:
     input:
         lambda wildcards: PATH_TO_REFERENCES + "/" + wildcards.reference_strain_basename
     output:
-        fa = OUT + "/reference/strains/{reference_strain_basename, [^/]+\.(?:fa|fasta|fna)}",
-        yaml = OUT + "/reference/strains/{reference_strain_basename, [^/]+\.(?:fa|fasta|fna)}.accessions.yaml"
+        fa = OUT + r"/reference/strains/{reference_strain_basename, [^/]+\.(?:fa|fasta|fna)}",
+        yaml = OUT + r"/reference/strains/{reference_strain_basename, [^/]+\.(?:fa|fasta|fna)}.accessions.yaml"
     params:
         # Custom metadata flags to whitelist missing conda/container for check_rule_environments validation function
         conda_not_needed=True,

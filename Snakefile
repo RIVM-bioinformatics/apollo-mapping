@@ -12,7 +12,7 @@ scripts_path = os.path.join(workflow_path, "scripts")
 # Sample wildcard is constrained to all characters except "/"
 # Otherwise files with the same extension in subdirs match as well
 wildcard_constraints:
-    sample="[^\/]+",
+    sample=r"[^\/]+",
     ref_type="(species|strain)"
 
 
