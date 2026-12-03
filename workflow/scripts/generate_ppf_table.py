@@ -8,31 +8,30 @@ import numpy as np
 import scipy.stats as stats
 import pandas as pd
 import yaml
-from typing import Union, List, TYPE_CHECKING
+from collections.abc import Iterable
+from typing import Union
 import argparse
-
-if TYPE_CHECKING:
-    import numpy as np
 
 ths = [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.10, 0.25]
 ths += [(1.0 - th) for th in reversed(ths)]
 PPF_TABLE_DEFAULTS = ths
 
-def generate_ppf_table(model_name: str, params: tuple, p_values: Union[np.ndarray|List[float]|None]=None, num_digits:Union[int|None]=None) -> pd.DataFrame:
+def generate_ppf_table(model_name: str, params: tuple, p_values: Iterable[float]|None=None, num_digits:Union[int|None]=None) -> pd.DataFrame:
     __doc__
     try:
         model = getattr(stats, model_name)
     except AttributeError:
-        print(f"Error: Model '{model_name}' is no scipy.stats supported model.")
-        return
+        msg = f"Error: Model '{model_name}' is no scipy.stats supported model."
+        raise AttributeError(msg)
 
+    p_values = list(p_values) if p_values is not None else []
     p_values = p_values or PPF_TABLE_DEFAULTS
 
-    def _round(value:float,num_digits=num_digits) -> float:
+    def _round(value:float,num_digits=num_digits) -> Union[float,int]:
         if num_digits is None:
             return value
         elif num_digits == 0:
-            return int(value)
+            return int(round(value,0))
         else:
             return round(value, num_digits)
 
@@ -49,7 +48,7 @@ def parse_p_values(p_str: str) -> list[float]:
         p_list = [float(p.strip()) for p in p_str.split(",")]
 
         # Validate that all probabilities are strictly between 0 and 1
-        if any(p <= 0 or p >= 1 for p in p_list):
+        if any(p <= 0 or p >= 1 or np.isnan(p) for p in p_list):
             raise argparse.ArgumentTypeError(
                 "All p-values must be strictly between 0 and 1 (exclusive)."
             )
