@@ -189,7 +189,7 @@ def validate_reference_dataset(dbpath:str) -> str:
 def slugify_str_choice_type(value: str, decapitalized:bool=True) -> str:
     """ helper function to slugify provided choice for species, accession, clade or cladegroup """
     value = value.strip()
-    if re.search("^(GCA|GCF)_\d+", value):
+    if re.search(r"^(GCA|GCF)_\d+", value):
         return value
     # slugify and de-capitalize
     value = value.replace(" ", "_").replace(".", "")
