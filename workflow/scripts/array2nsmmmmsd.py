@@ -2,6 +2,7 @@
 """ output a yaml containing basic statistics to stdout from one-value-per-line numerical input"""
 
 # Python Imports
+from decimal import Decimal
 import pandas as pd
 import sys
 
@@ -18,7 +19,9 @@ def main() -> None:
         def summed(v):
             return v
     else:
-        df['decimals']=df[C].astype('str').str.split('.', expand=True)[1].apply(lambda x: len(x))
+        df['decimals'] = df[C].apply(
+            lambda value: max(0, -Decimal(str(value)).as_tuple().exponent)
+        )
         num_decimals = int(df['decimals'].median()) + 1
         del(df['decimals'])
         def summed(v):
