@@ -59,66 +59,68 @@ def get_parser() -> argparse.ArgumentParser:
     )
     return parser
 
-def sam2softclippedbed(sambam:Path) -> pd.DataFrame:
-    """ """
+def sam2softclippedbed(sambam:Path, allow_dual_side_clipped:bool=False) -> pd.DataFrame:
+    """Convert soft-clipped alignments to projected BED intervals.
+
+    Args:
+        sambam: Headered SAM or BAM file.
+        allow_dual_side_clipped: Include reads clipped on both sides when true.
+
+    Returns:
+        A dataframe of projected intervals, including original coordinates.
+
+    Raises:
+        RuntimeError: If conversion fails without producing output.
+    """
     genome_size_dict = read_genome_dict_from_sambam_file(sambam)
 
-    cmd = """ samtools view -e 'cigar =~ "S"' -h %s | samtools view -Sbh | bedtools bamtobed -i - -cigar """ % sambam
+    cmd = """ samtools view -e 'cigar =~ "S" && cigar !~ "H"' -h %s | samtools view -Sbh | bedtools bamtobed -i - -cigar """ % sambam
     p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     outs, errs = p.communicate()
+    PRE_FINAL_COLORDER: list[str] = ['chrom','sta','end','name','score','strand','cigar']
+    FINAL_COLORDER: list[str] = PRE_FINAL_COLORDER + ['orig']
+    if not outs:
+        if p.returncode or errs:
+            raise RuntimeError(f"Failed to convert {sambam}: {errs.decode(errors='replace')}")
+        return pd.DataFrame(columns=FINAL_COLORDER)
     del(errs)
     df = pd.read_csv(io.BytesIO(outs), sep='\t', header=None)
-    FINAL_COLORDER = ['chrom','sta','end','name','score','strand','cigar']
-    df.columns = FINAL_COLORDER
-    df['clip5p'] = df['cigar'].str.extract(r'^(\d+)S').astype(float)
-    df['clip3p'] = df['cigar'].str.extract(r'(\d+)S$').astype(float)
+    df.columns = PRE_FINAL_COLORDER
+    # clipL aka clipLeft aka clipLeading: in both strands respresenting clipping upstream of the alignment start
+    # clipR aka clipRight aka clipTrailing: in both strands respresenting clipping downstream of the alignment end
+    df['clipL'] = df['cigar'].str.extract(r'^(\d+)S').astype(float)
+    df['clipR'] = df['cigar'].str.extract(r'(\d+)S$').astype(float)
+    if not allow_dual_side_clipped:
+        df = df[df.clipL.isna() | df.clipR.isna()].copy()
+        if df.empty:
+            return pd.DataFrame(columns=FINAL_COLORDER)
 
     def get_clipped_coords(row:pd.Series) -> Tuple[int,int]:
-        """ convert clipping lengths to all-clipped coordinate sta,end ranges """
-        if (row['strand'],pd.isna(row['clip5p'])) == ('+',True):
-            return ( int(row['end']), int(row['end'])+int(row['clip3p']) )
-        elif (row['strand'], pd.isna(row['clip5p'])) == ('-', True):
-            return ( int(row['sta'])-int(row['clip3p']), int(row['sta']) )
-        elif (row['strand'], pd.isna(row['clip3p'])) == ('+', True):
-            return ( int(row['sta'])-int(row['clip5p']), int(row['sta']) )
-        elif (row['strand'], pd.isna(row['clip3p'])) == ('-', True):
-            return ( int(row['end']), int(row['end'])+int(row['clip5p']) )
+        """ convert clipping lengths to the *projected*  coordinate sta,end ranges of the clipped area """
+        if pd.isna(row['clipL']) == True:
+            # only right-clipped; projection is downstream of the end coordinate
+            return ( int(row['end']), int(row['end'])+int(row['clipR']) )
+        elif pd.isna(row['clipR']) == True:
+            # only left-clipped; projection is upstream of the start coordinate
+            return ( int(row['sta'])-int(row['clipL']), int(row['sta']) )
         else:
-            # !important! mapping clipped on both sides,
-            # so will end up as two all-clipped coordinate sta,end ranges
-            return (0,0)
+            # Dual-sided rows are either removed or split before this helper runs.
+            return (0,0)  # pragma: no cover
 
     # append original coordinates as concatenated string (track-and-trace input to output)
     df['orig'] = df['sta'].astype(str) + ',' + df['end'].astype(str)
     # now deal with dual-side clippings. These will yield original rows to get duplicated!
-    ext5p = df[ ~df.clip5p.isna() & ~df.clip3p.isna() ].copy()
-    ext3p = ext5p.copy()
-    df = df[ df.clip5p.isna() | df.clip3p.isna() ]
-    ext5p.clip3p = pd.NA
-    ext3p.clip5p = pd.NA
-    for _df in (df, ext5p, ext3p):
-        _df[['clip_sta', 'clip_end']] = _df.apply(get_clipped_coords, axis=1, result_type='expand')
-
-    if False:
-        for _df in (ext5p, ext3p):
-            #print(_df.shape)
-            #print(_df.head(20))
-            #print(_df[_df.clip_sta == _df.clip_end].shape)
-            #print(_df[_df.clip_sta == _df.clip_end].head(20))
-            #copied = _df.copy()
-            _df['clip_sta'] = _df['clip_sta'].clip(lower=0)
-            _df['clip_end'] = np.minimum(_df['clip_end'], _df['chrom'].map(genome_size_dict))
-            # remove entries with 0,0 or end,end coordinates (clipping at the very exterior of the sequences)
-            _df  = _df[_df.clip_sta != _df.clip_end]
-            #print(_df[_df.clip_sta == _df.clip_end].shape)
-            #print(_df[_df.clip_sta == _df.clip_end].head(20))
-            #print(copied[copied.index.isin(_df[_df.clip_sta == _df.clip_end].index.tolist())].head(20))
-        #print(ext5p.head(20))
-        #print(ext3p.head(20))
-        sys.exit()
+    extL = df[ ~df.clipL.isna() & ~df.clipR.isna() ].copy()
+    extR = extL.copy()
+    df = df[ df.clipL.isna() | df.clipR.isna() ]
+    extL.clipR = pd.NA
+    extR.clipL = pd.NA
+    for _df in (df, extL, extR):
+        if not _df.empty:
+            _df[['clip_sta', 'clip_end']] = _df.apply(get_clipped_coords, axis=1, result_type='expand')
 
     # finalize: concat, set 0<=..<=end coordinates, sort and make BED6+cigar+orig
-    df = pd.concat([df,ext5p,ext3p])
+    df = pd.concat([df,extL,extR])
     df['clip_sta'] = df['clip_sta'].clip(lower=0)
     df['clip_end'] = np.minimum(df['clip_end'], df['chrom'].map(genome_size_dict))
     # remove entries with 0,0 or end,end coordinates (clipping at the very exterior of the sequences)
@@ -126,9 +128,9 @@ def sam2softclippedbed(sambam:Path) -> pd.DataFrame:
     df.sort_values(by=['chrom','clip_sta','clip_end'],ascending=[True,True,False], inplace=True)
 
     # refactor to final dataframe
-    df.drop(columns=['sta','end','clip5p','clip3p'], inplace=True)
+    df.drop(columns=['sta','end','clipL','clipR'], inplace=True)
     df.rename(columns=dict(clip_sta='sta',clip_end='end'),inplace=True)
-    df = df[FINAL_COLORDER+['orig']]
+    df = df[FINAL_COLORDER]
     df.reset_index(drop=True, inplace=True)
 
     #print(df.head(50))
