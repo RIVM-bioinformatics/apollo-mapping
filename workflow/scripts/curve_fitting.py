@@ -17,12 +17,12 @@ Args (CLI):
 
 Raises:
     ValueError: If no local noise valley is found, coverage falls below the minimum
-        threshold, an unsupported model name is given, or distribution parameters have
-        an unexpected count.
+        threshold, BigWig coverage contains missing or non-finite values, an unsupported
+        model name is given, or distribution parameters have an unexpected count.
     NotImplementedError: If quality-of-fit calculation is requested for an unsupported
         SciPy distribution.
-    InsufficientDataPoints: If delimited observations are below the required minimum
-        count for curve fitting.
+    InsufficientDataPoints: If no usable observations remain or delimited observations
+        are below the required minimum count for curve fitting.
 
 Returns:
     None: Writes selected models and PPF threshold tables to the specified YAML file.
@@ -32,6 +32,7 @@ Authors: Sofie Hofman & Ate van der Burgt
 
 from dataclasses import dataclass
 import argparse
+from collections.abc import Iterable
 import pathlib
 import pyBigWig
 import yaml
@@ -42,8 +43,9 @@ from scipy import stats
 from scipy import signal
 import logging
 import plotly.graph_objects as go
-import pandas as pd
-from typing import Union, List#, TYPE_CHECKING (ask Ate)
+from typing import Union
+
+from generate_ppf_table import generate_ppf_table, parse_p_values
 
 # Define default probability thresholds
 ths = [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.10, 0.25]
@@ -71,7 +73,7 @@ class BestFit():
     
     name:str
     aic:float
-    distribution:str
+    distribution: stats.rv_continuous | str
     params:tuple
     qof:float
 
@@ -81,23 +83,6 @@ class FilterValues(BestFit):
     """Class to encapsulate the filter values."""
     data_type:str
     
-def parse_p_values(p_str: str) -> list[float]:
-    """Convert a comma-separated string of probabilities into a list of floats."""
-    try:
-        # Split by comma and convert each element to a float
-        p_list = [float(p.strip()) for p in p_str.split(",")]
-
-        # Validate that all probabilities are strictly between 0 and 1
-        if any(p <= 0 or p >= 1 for p in p_list):
-            raise argparse.ArgumentTypeError(
-                "All p-values must be strictly between 0 and 1 (exclusive)."
-            )
-        return p_list
-    except ValueError:
-        raise argparse.ArgumentTypeError(
-            "p-values must be a comma-separated list of numerical values."
-        )
-
 def count_variant_scores(vcf_file:str) -> dict:
     """Count the amount of times a quality score value occurs in a .vcf file
 
@@ -145,11 +130,21 @@ def count_coverage_per_base(file:str) -> dict:
 
     #count coverage instances per base pair
     all_values = Counter()
-    for chromosome, length in bw.chroms().items():
-        values = np.array(bw.values(chromosome, 0, length))
-        int_values = np.round(values).astype(int)
-        all_values.update(int_values.tolist())
-    bw.close()
+    try:
+        for chromosome, length in bw.chroms().items():
+            values = np.asarray(bw.values(chromosome, 0, length), dtype=float)
+            if len(values) != length or not np.isfinite(values).all():
+                raise ValueError(
+                    f"BigWig file {file} contains missing or non-finite coverage "
+                    f"values for chromosome {chromosome}."
+                )
+            int_values = np.round(values).astype(int)
+            all_values.update(int_values.tolist())
+    finally:
+        bw.close()
+
+    if not all_values:
+        raise InsufficientDataPoints(f"No coverage observations found in BigWig file {file}.")
 
     # sort values
     coverage_counts = dict(sorted(all_values.items()))
@@ -307,6 +302,10 @@ def determine_highest_peak(counts:dict, data_type:str, prior_mu=None, prior_stdv
     data = []
     for value, count in counts_peaks.items():
         data.extend([value] * count)
+    if not data:
+        raise InsufficientDataPoints(
+            f"No usable {data_type} observations remain after filtering."
+        )
     data = np.array(data)
     cutoff = np.percentile(data, 95)
     data = data[data <= cutoff]
@@ -387,6 +386,10 @@ def make_delimited_dataframe(counts: dict, highest_peak: HighestPeak) -> dict:
 
     # determine minimum value
     below_peak_counts = {coverage: count for coverage, count in counts_min_max.items() if coverage<=highest_peak.value}
+    if not below_peak_counts:
+        raise InsufficientDataPoints(
+            f"No positive observations at or below peak {highest_peak.value}."
+        )
     mincount = min(below_peak_counts.values())
     lower_limit = [k for k, v in below_peak_counts.items() if v == mincount][0] # if there are multiple minimum values with same count the first occurence is chosen
 
@@ -644,58 +647,20 @@ def plot_fitting_results(results: list[tuple], counts: dict[int, int], filtered_
 
     return fig
 
-def generate_ppf_table(
+def make_filter_values(
     best_fit: BestFit,
     data_type: str,
-    p_values: Union[np.ndarray, List[float], None] = None,
-    num_digits: Union[int, None] = 0,
+    p_values: Iterable[float] | None = None,
 ) -> tuple[str, dict]:
-    """Generate a PPF threshold mapping for the best-fitting SciPy statistical model.
-
-    Args:
-        best_fit (BestFit): Dataclass containing the best fitting distribution and parameters.
-        data_type (str): Type of data being processed ('coverage' or 'score').
-        p_values (list[float] | np.ndarray | None): Probabilities to evaluate. Defaults to PPF_TABLE_DEFAULTS.
-        num_digits (int | None): Decimal places to round thresholds (0 returns int, None disables rounding).
-
-    Returns:
-        tuple[str, dict]: The distribution name and a dictionary mapping {p_value: threshold}.
-    """
+    """Return the selected model label and its integer-rounded PPF thresholds."""
     logging.info(f"Determining filter values for {data_type} using {best_fit.name}...")
-
-    p_values = p_values if p_values is not None else PPF_TABLE_DEFAULTS
-    params = tuple(map(float, best_fit.params))
-
-    # Retrieve scipy.stats model (uses the object stored on BestFit, or falls back to name lookup)
-    if hasattr(best_fit.distribution, "ppf"):
-        model = best_fit.distribution
-    else:
-        try:
-            model = getattr(stats, best_fit.distribution)
-        except AttributeError as e:
-            raise ValueError(
-                f"Model '{best_fit.distribution}' is not a supported scipy.stats model."
-            ) from e
-
-    def _round(value: float) -> Union[int, float]:
-        if np.isnan(value):
-            return float("nan")
-        if num_digits is None:
-            return float(value)
-        elif num_digits == 0:
-            return int(round(value))
-        else:
-            return round(float(value), num_digits)
-
-    # Guard against zero-variance edge cases (e.g., stdv <= 0)
-    if len(params) >= 2 and params[-1] <= 0:
-        loc = _round(params[-2])
-        ppf_dict = {float(p): loc for p in p_values}
-    else:
-        data = [(float(p), _round(model.ppf(p, *params))) for p in p_values]
-        df = pd.DataFrame(data, columns=("p", "threshold"))
-        ppf_dict = dict(df.itertuples(index=False, name=None))
-
+    model_name = (
+        best_fit.distribution
+        if isinstance(best_fit.distribution, str)
+        else best_fit.distribution.name
+    )
+    table = generate_ppf_table(model_name, best_fit.params, p_values, num_digits=0)
+    ppf_dict = dict(table.itertuples(index=False, name=None))
     logging.info(f"Determined filter values for {data_type}: {ppf_dict}")
     return best_fit.name, ppf_dict
 
@@ -805,15 +770,15 @@ def main():
     filtered_df_coverage = make_delimited_dataframe(coverage_counts, highest_peak_coverage)
     best_fit_coverage, fitted_models_coverage = curve_fitting(filtered_df_coverage, "coverage",min_summated_counts=args.min_summated_counts_cov)
     plot_fitting_results(fitted_models_coverage, coverage_counts, filtered_df_coverage, "coverage", output_html=args.plot_cov,)
-    filter_values_coverage = generate_ppf_table(best_fit_coverage, "coverage", args.p_values)
+    filter_values_coverage = make_filter_values(best_fit_coverage, "coverage", args.p_values)
 
     # score
     score_counts = count_variant_scores(args.vcf_file)
     highest_peak_score = determine_highest_peak(score_counts, "score")
     filtered_df_score = make_delimited_dataframe(score_counts, highest_peak_score)
     best_fit_score, fitted_models_score = curve_fitting(filtered_df_score, "score", min_summated_counts=args.min_summated_counts_score)
-    plot_fitting_results(fitted_models_score, coverage_counts, filtered_df_coverage, "score", output_html=args.plot_qual,)
-    filter_values_score = generate_ppf_table(best_fit_score, "score", args.p_values)
+    plot_fitting_results(fitted_models_score, score_counts, filtered_df_score, "score", output_html=args.plot_qual,)
+    filter_values_score = make_filter_values(best_fit_score, "score", args.p_values)
 
     # write resutls to file
     write_filter_values_to_file(args.output, filter_values_coverage, filter_values_score)
