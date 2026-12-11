@@ -1,38 +1,38 @@
 #!/usr/bin/env python3
-"""Determine genomic coverage and variant quality filtering thresholds via distribution fitting.
+"""Fit genomic coverage or variant quality distributions.
 
-Reads coverage values from a BigWig file and variant quality (QUAL) scores
-from a pre-normalized VCF file, identifies the primary distribution peak while accounting for low-value
-noise and peak assumptions, delimits the distribution around the peak, fits candidate
-SciPy probability distributions ranked by AIC, and exports percent-point function (PPF)
-quantile thresholds to a YAML configuration file.
+The module provides separate ``coverage`` and ``quality`` command modes. Coverage
+mode reads a BigWig file and quality mode reads a pre-normalized VCF file, with
+optional INFO/TYPE filtering for SNP or indel records. Both modes locate the
+main peak, delimit observations, fit configured SciPy distributions, and select
+a result by AIC and quality of fit.
 
-Args (CLI):
-    coverage, quality: Fit one input independently; use the mode's --help for options.
-        Quality mode can select INFO/TYPE=snp or INFO/TYPE=ins/del records.
-    -o, --output: Path to the output YAML file.
-    --p_values: Optional comma-separated probabilities for PPF evaluation.
-    --min-counts: Minimum required observations for curve fitting.
+An optional normal prior can constrain the peak by using a fit from YAML or
+explicit mean and standard deviation values. The command writes a YAML result
+with ``fit`` or ``no_fit`` status and, for successful fits, the selected model,
+PPF threshold table, peak, and quality of fit. It can also write an optional
+HTML fitting plot. By default, fitting uses at most 500,000 observations sampled
+without replacement with seed 0; ``--downsample none`` disables sampling.
+The minimum observation count is checked before sampling.
 
-Raises:
-    ValueError: If no local noise valley is found, coverage falls below the minimum
-        threshold, BigWig coverage contains missing or non-finite values, an unsupported
-        model name is given, or distribution parameters have an unexpected count.
-    NotImplementedError: If quality-of-fit calculation is requested for an unsupported
-        SciPy distribution.
-    InsufficientDataPoints: If no usable observations remain or delimited observations
-        are below the required minimum count for curve fitting.
+The coverage and quality fitting commands use at most 500,000 delimited
+observations by default, sampled without replacement with seed 0. Use
+`--downsample 100000` to set another limit or `--downsample none` (also `false`)
+to fit all observations. `--min-counts` is checked before sampling. Sampling
+can change the selected model, quality of fit, and PPF thresholds; compare
+against `--downsample none` when evaluating its effect on a dataset.
 
-Returns:
-    None: Writes selected models and PPF threshold tables to the specified YAML file.
-        Single-mode output contains a status and either the fit or a no-fit reason.
+For peak detection, observations above the 95th percentile of the
+type-prepared candidates are excluded. This is separate from downsampling:
+the peak is used to delimit the original counts for fitting.
+
 
 Authors: Sofie Hofman & Ate van der Burgt
 """
 
 from dataclasses import dataclass
 import argparse
-from collections.abc import Iterable
+from collections.abc import Sequence
 import math
 from numbers import Real
 import pyBigWig
@@ -44,31 +44,37 @@ from scipy import stats
 from scipy import signal
 import logging
 import plotly.graph_objects as go
-from typing import ClassVar, Union
+from typing import ClassVar
 
-from generate_ppf_table import generate_ppf_table, parse_p_values
+from generate_ppf_table import generate_ppf_table, parse_p_values, PPF_TABLE_DEFAULTS
 
-# Define default probability thresholds
-ths = [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.10, 0.25]
-ths += [(1.0 - th) for th in reversed(ths)]
-PPF_TABLE_DEFAULTS = ths
+## Define default probability thresholds
+#ths = [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.10, 0.25]
+#ths += [(1.0 - th) for th in reversed(ths)]
+#PPF_TABLE_DEFAULTS = ths
+DEFAULT_DOWNSAMPLE = 500000
+DOWNSAMPLE_SEED = 0
 
 class InsufficientDataPoints(Exception):
     """Custom exception to indicate insufficient data points for curve fitting."""
     pass
 
+
 class ModelValuesOutOfBounds(ValueError):
     """Custom exception to indicate that the model values are out of expected bounds."""
     pass
 
+
 class NoPeakFound(ValueError):
     """No distinct peak can be identified in the observations."""
+
 
 @dataclass
 class HighestPeak():
     """Class to encapsulate the highest peak and its count."""
     value:int
     count:int
+
 
 @dataclass
 class BestFit():
@@ -86,7 +92,8 @@ class BestFit():
 class FilterValues(BestFit):
     """Class to encapsulate the filter values."""
     data_type:str
-    
+
+
 def count_variant_scores(vcf_file: str, variant_type: str | None = None) -> dict:
     """Count the amount of times a quality score value occurs in a .vcf file
 
@@ -184,6 +191,7 @@ def count_coverage_per_base(file:str) -> dict:
 
     return coverage_counts
 
+
 def get_extrema_threshold(data: np.ndarray, bins: int = 100, smooth_window: int = 5) -> float:
     """Estimate a dynamic threshold separating low-value noise from the main distribution peak.
 
@@ -229,231 +237,12 @@ def get_extrema_threshold(data: np.ndarray, bins: int = 100, smooth_window: int 
 
     return dynamic_threshold
 
-def check_peak_assumptions(highest_peak, counts_peaks: dict, mu: float, stdv: float, data_type: str) -> None:
-    """Warn on peak-shape violations and reject extremely low coverage.
 
-    Raises:
-        ModelValuesOutOfBounds: If the coverage peak is below seven.
-    """
-
-    # check lower limits of data coverage
-    if data_type == "coverage":
-        coverage_threshold = 7
-        if highest_peak.value < coverage_threshold:
-            raise ModelValuesOutOfBounds(f"Data coverage is below the minimum threshold {coverage_threshold}. Please check the input data.")
-        elif coverage_threshold <= highest_peak.value < 12:
-            logging.warning(f"Data coverage is very low ({highest_peak.value}x). Please check the input data.")
-
-    #make bins around the highest peak
-    step = max(1, int(round(0.25 * stdv)))
-    half_step = step // 2
-    start = highest_peak.value - half_step - (2* step)
-
-    bins = [
-        list(range(start,              start + step)),       # Bin Index 0
-        list(range(start + step,       start + 2 * step)),   # Bin Index 1
-        list(range(start + 2 * step,   start + 3 * step)),   # Bin Index 2 (Center)
-        list(range(start + 3 * step,   start + 4 * step)),   # Bin Index 3
-        list(range(start + 4 * step,   start + 5 * step))    # Bin Index 4
-    ] 
-    
-    #check if summated count B{-2}<B{-1}<B>B{+1}>{B+2}
-    bin_counts = []
-    for bin in bins:
-        current_bin_count = 0
-        for bin_value in bin:
-            current_bin_count += counts_peaks.get(bin_value, 0)
-        bin_counts.append(current_bin_count)
-
-    # check if assumption of B{-2}<B{-1}<B>B{+1}>{B+2} is violated
-    bin_assumption = (bin_counts[0] <= bin_counts[1] <= bin_counts[2] and 
-                        bin_counts[2] >= bin_counts[3] >= bin_counts[4])
-    if not bin_assumption:
-        logging.warning(
-            f"""The assumption of B{{-2}}<B{{-1}}<B>B{{+1}}>B{{+2}} is violated for the highes peak {highest_peak.value}: {data_type}.
-                    Current bin values are:
-                    B{{-2}}:
-                        coverage range: {bins[0]}
-                        summated count: {bin_counts[0]}
-                    B{{-1}}:
-                        coverage range: {bins[1]}
-                        summated count: {bin_counts[1]}
-                    B:
-                        coverage range: {bins[2]}
-                        summated count: {bin_counts[2]}
-                    B{{+1}}:
-                        coverage range: {bins[3]}
-                        summated count: {bin_counts[3]}
-                    B{{+2}}:
-                        coverage range: {bins[4]}
-                        summated count: {bin_counts[4]}
-            """
-            )
-            
-    # check if highest peak in range mu +/- 2*stdv
-    if not (mu - 2 * stdv <= highest_peak.value <= mu + 2 * stdv):
-        logging.warning(
-            f"""The highest peak {highest_peak.value} is outside the expected range of mu +/- 2*stdv for {data_type}.
-            Highest peak: {highest_peak.value}
-            Expected range: {mu - 2 * stdv} - {mu + 2 * stdv}
-            """
-            )
-
-def determine_highest_peak(
-    counts_peaks: dict[int, int],
-    data_type: str,
-    prior_mu=None,
-    prior_stdv=None,
-    allow_no_valley=False,
-) -> HighestPeak:
-    """Determine the highest peak from already-prepared candidate counts.
-
-    Args:
-        counts_peaks: Candidate values and counts, filtered or binned by the caller.
-        data_type (str): data_type of data -> currently only supports coverage counts and Freebayes score counts
-        prior_mu (float): estimated mu from simulating a genome with same coverage and depth as sample.
-        Default is set to None.
-        prior_stdv (float): estimated stdev from simulating a genome with same coverage and depth as sample.
-        Default is set to None.
-        allow_no_valley (bool): Use the global peak if no noise valley is found.
-
-    Returns:
-        HighestPeak: The selected peak value and observation count.
-
-    Raises:
-        InsufficientDataPoints: If no usable observations remain.
-        NoPeakFound: If no noise valley exists and fallback is disabled.
-        ModelValuesOutOfBounds: If the coverage peak is too low.
-
-    """
-    logging.info(f"Determining highest peak for {data_type}...")
-
-    # remove upper 5% of data
-    data = []
-    for value, count in counts_peaks.items():
-        data.extend([value] * count)
-    if not data:
-        raise InsufficientDataPoints(
-            f"No usable {data_type} observations remain after filtering."
-        )
-    data = np.array(data)
-    cutoff = np.percentile(data, 95)
-    data = data[data <= cutoff]
-
-    # calculate stdv and mu if not given
-    if prior_stdv is None and prior_mu is None:
-        mu, stdv = stats.norm.fit(data)
-    else:
-        mu = prior_mu
-        stdv = prior_stdv
-
-    # determine highest peak
-    max_value = int(max(counts_peaks, key=counts_peaks.get))
-    max_count = counts_peaks[max_value]
-    highest_peak = HighestPeak(max_value, max_count)
-
-    # check if highest peak is right of local minimum
-    try:
-        dynamic_threshold = get_extrema_threshold(data)
-    except NoPeakFound:
-        if not allow_no_valley:
-            raise
-        logging.warning(
-            "No noise valley found for %s; using the global peak.", data_type
-        )
-        dynamic_threshold = None
-    if dynamic_threshold is not None:
-        print(f"Dynamic threshold for {data_type}: {dynamic_threshold}")
-    if dynamic_threshold is not None and max_value <= dynamic_threshold:
-        logging.warning(
-            f"""The highest peak is left of the local minimum.
-            Highest peak: {max_value}
-            Local minimum: {dynamic_threshold}
-            Determining highest peak based on local minimum instead of global maximum for {data_type}.
-            """
-        )
-
-        # determine highest peak right of the local minimum
-        secondary_max_count, secondary_max_value = max(
-            (
-                (count, value)
-                for value, count in counts_peaks.items()
-                if value > dynamic_threshold
-            ),
-            default=(None, None),
-        )
-        if secondary_max_value is not None:
-            highest_peak = HighestPeak(secondary_max_value, secondary_max_count)
-            max_value = secondary_max_value
-            max_count = secondary_max_count
-        else:
-            logging.warning(
-                f"""No peak found right of the local minimum for {data_type}.
-                Highest peak remains as global maximum: {max_value}
-                """
-            )
-
-    # check if highest peak is actually highest peak and within mu +/- 2*stdv
-    check_peak_assumptions(highest_peak, counts_peaks, mu, stdv, data_type)
-
-    # log output values in table
-    log_lines = [
-        "\n" + "=" * 69,
-        f"   HIGHEST PEAK METRICS FOR {data_type.upper()}",
-        "=" * 69,
-        f"{'Mu (Mean)':<15} | {'Stdv':<15} | {'Highest Peak':<15} | {'Highest Count':<15}",
-        "-" * 69,
-        f"{float(mu):<15.2f} | {float(stdv):<15.2f} | {int(max_value):<15} | {int(max_count):<15}",
-        "=" * 69,
-    ]
-    logging.info("\n".join(log_lines))
-     
-    return highest_peak
-        
-    
-def make_delimited_dataframe(counts: dict, highest_peak: HighestPeak) -> dict:
-    """Delimit dataframe to a range around the highest peak to exclude outliers and make it more suitable for curve fitting
-
-    Args:
-        coverage_counts (dict): dictonary with coverage values as keys and the amount of times 
-        they occur in the data as values, e.g. {coverage:occurance}
-        highest_peak (tuple): tuple containing the coverage value of the highest peak and its count, e.g. (coverage, count)
-    Returns:
-        dict: dictonary with coverage values as keys and the amount of times they occur in the data as values, 
-        e.g. {coverage:occurance}, but only for coverage values within a certain range around the highest peak
-
-    Raises:
-        InsufficientDataPoints: If no positive observations occur at or below the peak.
-    """
-    logging.info("Delimiting dataframe to a range around the highest peak...")
-            
-    # filter out coverage 0
-    counts_min_max = counts.copy()
-    for key in list(counts_min_max.keys()):
-        if key <= 0:
-            del counts_min_max[key]
-
-    # determine minimum value
-    below_peak_counts = {coverage: count for coverage, count in counts_min_max.items() if coverage<=highest_peak.value}
-    if not below_peak_counts:
-        raise InsufficientDataPoints(
-            f"No positive observations at or below peak {highest_peak.value}."
-        )
-    mincount = min(below_peak_counts.values())
-    lower_limit = [k for k, v in below_peak_counts.items() if v == mincount][0] # if there are multiple minimum values with same count the first occurence is chosen
-
-    # determine maximum value
-    upper_limit = highest_peak.value + (highest_peak.value - lower_limit)   #mirrors the minimum value so assumes a normal distribution
-
-    # delimit dataframe to minimum and maximum values
-    filtered_counts = {}
-    for key, value in counts.items():
-        if lower_limit <= key <= upper_limit:
-            filtered_counts[key] = value
-
-    return filtered_counts
-
-def calculate_quality_of_fit(distribution, data, params) -> float:
+def calculate_quality_of_fit(
+    distribution: stats.rv_continuous,
+    data: Sequence[float] | np.ndarray,
+    params: Sequence[float] | np.ndarray,
+) -> float:
     """Compare observed and conditional model probabilities in integer-centered bins.
 
     The result is one minus total variation distance over the observed range.
@@ -467,9 +256,20 @@ def calculate_quality_of_fit(distribution, data, params) -> float:
     logging.info(f"Calculating quality of fit for {distribution.name}...")
 
     # check distribution input
-    supported_distributions = ("norm", "gennorm", "hypsecant", "t")
-    if distribution.name not in supported_distributions:
+    supported_distributions_num_params: dict[str, int] = {
+        "norm": 2,
+        "hypsecant": 2,
+        "gennorm": 3,
+        "t": 3,
+    }
+    if distribution.name not in supported_distributions_num_params:
         raise NotImplementedError(f"calculate_qualty_of_fit: {distribution.name}")
+    expected_params = supported_distributions_num_params[distribution.name]
+    if len(params) != expected_params:
+        raise ValueError(
+            f"Model {distribution.name} requires {expected_params} parameters; "
+            f"received {len(params)}."
+        )
 
     # make binning structure
     counted = Counter(data)
@@ -483,11 +283,9 @@ def calculate_quality_of_fit(distribution, data, params) -> float:
     if len(params) == 3:
         shape_param, mu, stdv = params
         extra_kwargs = {extra_params[distribution.name]: shape_param}
-    elif len(params) == 2:
+    else:
         mu, stdv = params
         extra_kwargs = {}
-    else:
-        raise ValueError(f"Unexpected amount of parameters: {len(params)}")
 
     # calculate quality of fit metric
     cdf = distribution.cdf(bin_edges, loc=mu, scale=stdv, **extra_kwargs)
@@ -501,177 +299,6 @@ def calculate_quality_of_fit(distribution, data, params) -> float:
     qof = float(1.0 - np.abs(observed - probabilities / mass).sum() / 2)
 
     return qof
-
-
-def log_fitting_results(results: list, data_type:str) -> None:
-    """
-    Cleans up distribution fitting results and logs them with accurate headers.
-    """
-    log_lines = [
-        "\n" + "="*85,
-        f"   DISTRIBUTION FITTING SUMMARY FOR {data_type.upper()}",
-        "="*85,
-        f"{'Distribution Name':<22} | {'AIC':<15} | {'QoF':<12} | {'Parameters':<30}",
-        "-"*85
-    ]
-    
-    # Unpack results and format them for logging
-    for name, aic, _scipy_obj, params, qof in results:
-        clean_params = tuple(round(float(p), 4) for p in params)
-        
-        line = (
-            f"{name:<22} | "
-            f"{aic:<15.2f} | "
-            f"{qof:<12.4f} | "
-            f"{clean_params}"
-        )
-        log_lines.append(line)
-        
-    log_lines.append("="*85)
-    logging.info("\n".join(log_lines))
-
-def plot_fitting_results(results: list[tuple], counts: dict[int, int], filtered_counts: dict[int, int], 
-                         data_type: str, output_html: Union[str, Path, None] = None,) -> go.Figure | None:
-    """Plot observed count histograms as bars with fitted probability density curves overlaid.
-
-    Args:
-        results (list[tuple]): Evaluated models from `BaseFitter._curve_fitting` as `(name, aic, dist, params, qof)` tuples.
-        counts (dict[int, int]): Full unfiltered mapping of observed values to occurrence counts.
-        filtered_counts (dict[int, int]): Delimited mapping of values used for distribution fitting.
-        data_type (str): Metric label ('coverage' or 'score') used for axis labels and title.
-        output_html (str | Path | None, optional): Optional file path to save the interactive Plotly figure as HTML.
-
-    Returns:
-        go.Figure | None: The generated Plotly Figure object, or None if `filtered_counts` is empty.
-
-    """
-    logging.info(f"Plotting fitting results for {data_type}...")
-
-    total_counts = sum(filtered_counts.values())
-    if total_counts == 0:
-        logging.warning(f"No filtered data available to plot distributions for {data_type}.")
-        return None
-
-    raw_keys = list(counts.keys())
-    raw_values = list(counts.values())
-
-    filtered_keys = list(filtered_counts.keys())
-    filtered_values = list(filtered_counts.values())
-
-    fig = go.Figure()
-
-    # 1. Raw counts (background reference)
-    fig.add_trace(
-        go.Bar(
-            x=raw_keys,
-            y=raw_values,
-            name="Raw Counts (Unfiltered)",
-            marker_color="rgba(169, 169, 169, 0.35)",
-            hovertemplate="Value: %{x}<br>Count: %{y}<extra></extra>",
-        )
-    )
-
-    # 2. Delimited counts used for fitting (foreground bars)
-    fig.add_trace(
-        go.Bar(
-            x=filtered_keys,
-            y=filtered_values,
-            name="Delimited Counts (Fitted)",
-            marker_color="rgba(100, 149, 237, 0.75)",
-            hovertemplate="Value: %{x}<br>Count: %{y}<extra></extra>",
-        )
-    )
-
-    # 3. Fitted probability density curves scaled to discrete integer bin counts (bin_width = 1)
-    x_min, x_max = min(filtered_keys), max(filtered_keys)
-    x_span = max(1, x_max - x_min)
-    pad = max(2, int(round(0.1 * x_span)))
-
-    plot_x_min = max(0, x_min - pad)
-    plot_x_max = x_max + pad
-
-    x = np.linspace(x_min, x_max, 500)
-
-    for i, (name, aic, distribution, params, qof) in enumerate(results):
-        y_scaled = distribution.pdf(x, *params) * total_counts
-        is_best = i == 0
-
-        fig.add_trace(
-            go.Scatter(
-                x=x,
-                y=y_scaled,
-                mode="lines",
-                name=f"{name} (AIC: {aic:.1f}, QoF: {qof:.3f})",
-                line=dict(width=3 if is_best else 2, dash="solid" if is_best else "dash"),
-            )
-        )
-
-    xaxis_label = "Quality Score" if data_type == "score" else "Coverage Depth"
-    fig.update_layout(
-        title=f"Genomic {data_type.capitalize()} Distribution & Model Fitting",
-        xaxis_title=xaxis_label,
-        yaxis_title="Summated Count",
-        xaxis=dict(range=[plot_x_min, plot_x_max]),
-        barmode="overlay",
-        template="plotly_white",
-        legend=dict(yanchor="top", y=0.99, xanchor="right", x=0.99),
-        hovermode="x unified",
-    )
-
-    if output_html is not None:
-        out_path = Path(output_html)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        fig.write_html(out_path)
-        logging.info(f"Saved {data_type} fit plot to {out_path}")
-    else:
-        fig.show()
-
-    return fig
-
-def make_filter_values(
-    best_fit: BestFit,
-    data_type: str,
-    p_values: Iterable[float] | None = None,
-) -> tuple[str, dict]:
-    """Return the selected model label and its integer-rounded PPF thresholds."""
-    logging.info(f"Determining filter values for {data_type} using {best_fit.name}...")
-    model_name = (
-        best_fit.distribution
-        if isinstance(best_fit.distribution, str)
-        else best_fit.distribution.name
-    )
-    table = generate_ppf_table(model_name, best_fit.params, p_values, num_digits=0)
-    ppf_dict = dict(table.itertuples(index=False, name=None))
-    logging.info(f"Determined filter values for {data_type}: {ppf_dict}")
-    return best_fit.name, ppf_dict
-
-
-def write_filter_values_to_file(
-    output_path: Union[str, Path],
-    filter_values_coverage: tuple[str, dict],
-    filter_values_score: tuple[str, dict],
-) -> None:
-    """Write model names and PPF threshold tables for coverage and quality score to YAML."""
-    logging.info(f"Writing filter values to {output_path}...")
-
-    model_cov, ppf_table_cov = filter_values_coverage
-    model_score, ppf_table_score = filter_values_score
-
-    data = {
-        "coverage": {
-            "model": model_cov,
-            "ppf_table": ppf_table_cov,
-        },
-        "quality_score": {
-            "model": model_score,
-            "ppf_table": ppf_table_score,
-        },
-    }
-
-    path = Path(output_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w") as f:
-        yaml.safe_dump(data, f, sort_keys=False)
 
 
 @dataclass(frozen=True)
@@ -700,7 +327,7 @@ class DistributionPrior:
             distribution = getattr(stats, self.model)
             lower, upper = distribution.ppf(quantiles, loc=self.mean, scale=self.stdv)
             return float(lower), float(upper)
-        return self.mean - max_stdv * self.stdv, self.mean + max_stdv * self.stdv
+        return ( self.mean - max_stdv * self.stdv, self.mean + max_stdv * self.stdv )
 
 
 @dataclass(frozen=True)
@@ -748,8 +375,9 @@ def read_distribution_prior(path: Path) -> DistributionPrior:
 
 @dataclass
 class FittingResult:
-    """Represent either an accepted fit or an expected no-fit outcome."""
+    """Represent a fit or no-fit outcome and its fitter's data type."""
 
+    data_type: str
     reason: str | None = None
     peak: HighestPeak | None = None
     best_fit: BestFit | None = None
@@ -758,10 +386,26 @@ class FittingResult:
     filtered_counts: dict | None = None
 
 
+def _expand_peak_counts(counts: dict[int, int], data_type: str) -> np.ndarray:
+    """Expand candidate counts into observations.
+
+    Raises:
+        InsufficientDataPoints: If no usable observations remain.
+    """
+    observations: list[int] = []
+    for value, count in counts.items():
+        observations.extend([value] * count)
+    if not observations:
+        raise InsufficientDataPoints(
+            f"No usable {data_type} observations remain after filtering."
+        )
+    return np.array(observations)
+
+
 class BaseFitter:
     """Encapsulates fitting, prior validation and no-fit handling for one data type."""
 
-    data_type: str
+    data_type: ClassVar[str]
     minimum_required_observations: ClassVar[int]
     minimum_quality_of_fit: ClassVar[float]
     initial_dist_map: ClassVar[dict[str, stats.rv_continuous]] = {
@@ -777,12 +421,27 @@ class BaseFitter:
         peak_bounds: tuple[float, float] | None,
         min_counts: int,
         min_qof: float,
+        downsample: int | None = DEFAULT_DOWNSAMPLE,
     ) -> None:
-        """Configure the prior guard and minimum fit requirements."""
+        """Configure the prior guard, fitting requirements, and sampling limit.
+
+        Args:
+            downsample: Maximum observations to fit, or None to use all.
+
+        Raises:
+            ValueError: If the sampling limit is not a positive integer or None.
+        """
+        if downsample is not None and (
+            isinstance(downsample, bool)
+            or not isinstance(downsample, int)
+            or downsample < 1
+        ):
+            raise ValueError("downsample must be a positive integer or None")
         self.prior = prior
         self.peak_bounds = peak_bounds
         self.min_counts = min_counts
         self.min_qof = min_qof
+        self.downsample = downsample
 
     def read_counts(self, input_path: Path) -> dict:
         """Read observation counts from the input appropriate to this fitter.
@@ -793,20 +452,249 @@ class BaseFitter:
         raise NotImplementedError
 
     @classmethod
-    def prepare_peak_counts(cls, counts: dict[int, int]) -> dict[int, int]:
-        """Prepare data-type-specific counts used to locate candidate peaks.
+    def _apriori_manipulate_data(cls, counts: dict[int, int]) -> np.ndarray:
+        """Prepare data-type-specific candidate observations.
 
         Raises:
             NotImplementedError: If the subclass has not implemented this hook.
         """
         raise NotImplementedError
 
-    def _curve_fitting(self, filtered_counts: dict[int, int]) -> tuple[BestFit, list[tuple]]:
+    @classmethod
+    def _constrain_peak_assumptions(
+        cls,
+        highest_peak: HighestPeak,
+        counts_peaks: dict[int, int],
+        mu: float,
+        stdv: float,
+    ) -> None:
+        """Apply data-type-specific constraints to a candidate peak."""
+
+    @classmethod
+    def _check_peak_assumptions(
+        cls,
+        highest_peak: HighestPeak,
+        counts_peaks: dict[int, int],
+        mu: float,
+        stdv: float,
+    ) -> None:
+        """Apply peak constraints and warn on peak-shape violations.
+
+        Raises:
+            ModelValuesOutOfBounds: If the coverage peak is below seven.
+        """
+        cls._constrain_peak_assumptions(highest_peak, counts_peaks, mu, stdv)
+
+        # make bins around the highest peak
+        step = max(1, int(round(0.25 * stdv)))
+        half_step = step // 2
+        start = highest_peak.value - half_step - (2 * step)
+
+        bins = [
+            list(range(start, start + step)),  # Bin Index 0
+            list(range(start + step, start + 2 * step)),  # Bin Index 1
+            list(range(start + 2 * step, start + 3 * step)),  # Bin Index 2 (Center)
+            list(range(start + 3 * step, start + 4 * step)),  # Bin Index 3
+            list(range(start + 4 * step, start + 5 * step)),  # Bin Index 4
+        ]
+
+        # check if summated count B{-2}<B{-1}<B>B{+1}>{B+2}
+        bin_counts = []
+        for bin in bins:
+            current_bin_count = 0
+            for bin_value in bin:
+                current_bin_count += counts_peaks.get(bin_value, 0)
+            bin_counts.append(current_bin_count)
+
+        # check if assumption of B{-2}<B{-1}<B>B{+1}>{B+2} is violated
+        bin_assumption = (
+            bin_counts[0] <= bin_counts[1] <= bin_counts[2]
+            and bin_counts[2] >= bin_counts[3] >= bin_counts[4]
+        )
+        if not bin_assumption:
+            logging.warning(
+                f"""The assumption of B{{-2}}<B{{-1}}<B>B{{+1}}>B{{+2}} is violated for the highes peak {highest_peak.value}: {cls.data_type}.
+                    Current bin values are:
+                    B{{-2}}:
+                        coverage range: {bins[0]}
+                        summated count: {bin_counts[0]}
+                    B{{-1}}:
+                        coverage range: {bins[1]}
+                        summated count: {bin_counts[1]}
+                    B:
+                        coverage range: {bins[2]}
+                        summated count: {bin_counts[2]}
+                    B{{+1}}:
+                        coverage range: {bins[3]}
+                        summated count: {bin_counts[3]}
+                    B{{+2}}:
+                        coverage range: {bins[4]}
+                        summated count: {bin_counts[4]}
+            """
+            )
+
+        # check if highest peak in range mu +/- 2*stdv
+        if not (mu - 2 * stdv <= highest_peak.value <= mu + 2 * stdv):
+            logging.warning(
+                f"""The highest peak {highest_peak.value} is outside the expected range of mu +/- 2*stdv for {cls.data_type}.
+            Highest peak: {highest_peak.value}
+            Expected range: {mu - 2 * stdv} - {mu + 2 * stdv}
+            """
+            )
+
+    @classmethod
+    def _determine_highest_peak(
+        cls,
+        data: np.ndarray,
+        allow_no_valley: bool = False,
+    ) -> HighestPeak:
+        """Determine the highest peak from already-prepared observations.
+
+        Args:
+            data: Nonempty, filtered or binned candidate observations.
+            allow_no_valley: Use the global peak if no noise valley is found.
+
+        Returns:
+            The selected peak value and observation count.
+
+        Raises:
+            NoPeakFound: If no noise valley exists and fallback is disabled.
+            ModelValuesOutOfBounds: If the coverage peak is too low.
+        """
+        logging.info(f"Determining highest peak for {cls.data_type}...")
+
+        ## calculate stdv and mu for a normal distribution fit
+        mu, stdv = stats.norm.fit(data)
+
+        # determine highest peak
+        counts_peaks = dict(Counter(data.tolist()))
+        max_value = int(max(counts_peaks, key=counts_peaks.get))
+        max_count = counts_peaks[max_value]
+        highest_peak = HighestPeak(max_value, max_count)
+
+        # check if highest peak is right of local minimum
+        try:
+            dynamic_threshold = get_extrema_threshold(data)
+        except NoPeakFound:
+            if not allow_no_valley:
+                raise
+            logging.warning(
+                "No noise valley found for %s; using the global peak.", cls.data_type
+            )
+            dynamic_threshold = None
+        if dynamic_threshold is not None:
+            print(f"Dynamic threshold for {cls.data_type}: {dynamic_threshold}")
+        if dynamic_threshold is not None and max_value <= dynamic_threshold:
+            logging.warning(
+                f"""The highest peak is left of the local minimum.
+            Highest peak: {max_value}
+            Local minimum: {dynamic_threshold}
+            Determining highest peak based on local minimum instead of global maximum for {cls.data_type}.
+            """
+            )
+
+            # determine highest peak right of the local minimum
+            secondary_max_count, secondary_max_value = max(
+                (
+                    (count, value)
+                    for value, count in counts_peaks.items()
+                    if value > dynamic_threshold
+                ),
+                default=(None, None),
+            )
+            if secondary_max_value is not None:
+                highest_peak = HighestPeak(secondary_max_value, secondary_max_count)
+                max_value = secondary_max_value
+                max_count = secondary_max_count
+            else:
+                logging.warning(
+                    f"""No peak found right of the local minimum for {cls.data_type}.
+                Highest peak remains as global maximum: {max_value}
+                """
+                )
+
+        # check if highest peak is actually highest peak and within mu +/- 2*stdv
+        cls._check_peak_assumptions(highest_peak, counts_peaks, mu, stdv)
+
+        # log output values in table
+        log_lines = [
+            "\n" + "=" * 69,
+            f"   HIGHEST PEAK METRICS FOR {cls.data_type.upper()}",
+            "=" * 69,
+            f"{'Mu (Mean)':<15} | {'Stdv':<15} | {'Highest Peak':<15} | {'Highest Count':<15}",
+            "-" * 69,
+            f"{float(mu):<15.2f} | {float(stdv):<15.2f} | {int(max_value):<15} | {int(max_count):<15}",
+            "=" * 69,
+        ]
+        logging.info("\n".join(log_lines))
+
+        return highest_peak
+
+    @staticmethod
+    def _make_delimited_dataframe(
+        counts: dict[int, int], highest_peak: HighestPeak
+    ) -> dict[int, int]:
+        """Delimit counts to a range around the peak for curve fitting.
+
+        The upper limit mirrors the least frequent positive value at or below
+        the peak. Ties for that lower limit use the first value in counts.
+
+        Args:
+            counts: Observation values and their occurrence counts.
+            highest_peak: Peak value and count used to delimit observations.
+
+        Returns:
+            Counts within the inclusive limits around the peak.
+
+        Raises:
+            InsufficientDataPoints: If no positive observations occur at or below
+                the peak.
+        """
+        logging.info("Delimiting dataframe to a range around the highest peak...")
+
+        # filter out coverage 0
+        counts_min_max = counts.copy()
+        for key in list(counts_min_max.keys()):
+            if key <= 0:
+                del counts_min_max[key]
+
+        # determine minimum value
+        below_peak_counts = {
+            coverage: count
+            for coverage, count in counts_min_max.items()
+            if coverage <= highest_peak.value
+        }
+        if not below_peak_counts:
+            raise InsufficientDataPoints(
+                f"No positive observations at or below peak {highest_peak.value}."
+            )
+        mincount = min(below_peak_counts.values())
+        lower_limit = [k for k, v in below_peak_counts.items() if v == mincount][
+            0
+        ]  # if there are multiple minimum values with same count the first occurence is chosen
+
+        # determine maximum value
+        upper_limit = highest_peak.value + (
+            highest_peak.value - lower_limit
+        )  # mirrors the minimum value so assumes a normal distribution
+
+        # delimit dataframe to minimum and maximum values
+        filtered_counts = {}
+        for key, value in counts.items():
+            if lower_limit <= key <= upper_limit:
+                filtered_counts[key] = value
+
+        return filtered_counts
+
+    def _curve_fitting(
+        self, filtered_counts: dict[int, int]
+    ) -> tuple[BestFit, list[tuple]]:
         """Fit configured distributions and select the best model by AIC.
 
         Distributions are fitted by maximum likelihood. Optional distributions
         are evaluated when the best initial model's QoF is below the fitter's
-        minimum.
+        minimum. If configured, the data are sampled without replacement using
+        a fixed seed after checking the full delimited observation count.
 
         Args:
             filtered_counts: Delimited observations and their occurrence counts.
@@ -821,22 +709,66 @@ class BaseFitter:
         """
         logging.info(f"Fitting distributions to {self.data_type} data...")
 
+        def log_fitting_results(results: list, data_type:str) -> None:
+            """
+            Cleans up distribution fitting results and logs them with accurate headers.
+            """
+            log_lines = [
+                "\n" + "="*85,
+                f"   DISTRIBUTION FITTING SUMMARY FOR {data_type.upper()}",
+                "="*85,
+                f"{'Distribution Name':<22} | {'AIC':<15} | {'QoF':<12} | {'Parameters':<30}",
+                "-"*85
+            ]
+            
+            # Unpack results and format them for logging
+            for name, aic, _scipy_obj, params, qof in results:
+                clean_params = tuple(round(float(p), 4) for p in params)
+                
+                line = (
+                    f"{name:<22} | "
+                    f"{aic:<15.2f} | "
+                    f"{qof:<12.4f} | "
+                    f"{clean_params}"
+                )
+                log_lines.append(line)
+                
+            log_lines.append("="*85)
+            logging.info("\n".join(log_lines))
+
+
         if not self.initial_dist_map:
             raise ValueError("At least one initial distribution is required.")
 
-        # Build data array from counts.
-        data = []
-        num_datapoints = 0
-        for value, count in filtered_counts.items():
-            num_datapoints += count
-            data.extend([value] * count)
-
         # Check if there is enough data available for curve fitting.
+        num_datapoints = sum(filtered_counts.values())
         if num_datapoints < self.min_counts:
             raise InsufficientDataPoints(
                 f"Insufficient data points ({num_datapoints}) for curve fitting with {self.data_type} values."
                 f"Required minimum: {self.min_counts}"
             )
+
+        data: np.ndarray | list[int]
+        if self.downsample is not None and num_datapoints > self.downsample:
+            values, counts = zip(*sorted(filtered_counts.items()))
+            indices = np.random.default_rng(DOWNSAMPLE_SEED).choice(
+                num_datapoints, size=self.downsample, replace=False
+            )
+            data = np.asarray(values)[
+                np.searchsorted(np.cumsum(counts), indices, side="right")
+            ]
+            logging.info(
+                "Fitting %s sampled observations out of %s for %s.",
+                self.downsample,
+                num_datapoints,
+                self.data_type,
+            )
+        else:
+            data = [
+                value
+                for value, count in filtered_counts.items()
+                for _ in range(count)
+            ]
 
         results = []
         for name, dist in self.initial_dist_map.items():
@@ -881,36 +813,34 @@ class BaseFitter:
         """
         try:
             counts = self.read_counts(input_path)
-            prior_mean = self.prior.mean if self.prior else None
-            prior_stdv = self.prior.stdv if self.prior else None
-            counts_peaks = self.prepare_peak_counts(counts)
-            peak = determine_highest_peak(
-                counts_peaks,
-                self.data_type,
-                prior_mean,
-                prior_stdv,
+            data = self._apriori_manipulate_data(counts)
+            peak = self._determine_highest_peak(
+                data,
                 allow_no_valley=True,
             )
             if self.peak_bounds is not None:
                 lower, upper = self.peak_bounds
                 if not lower <= peak.value <= upper:
                     return FittingResult(
+                        data_type=self.data_type,
                         reason=f"Peak {peak.value} is outside prior bounds [{lower}, {upper}].",
                         peak=peak,
                     )
-            filtered_counts = make_delimited_dataframe(counts, peak)
+            filtered_counts = self._make_delimited_dataframe(counts, peak)
             best_fit, models = self._curve_fitting(filtered_counts)
         except (InsufficientDataPoints, ModelValuesOutOfBounds, NoPeakFound) as error:
-            return FittingResult(reason=str(error))
+            return FittingResult(data_type=self.data_type, reason=str(error))
 
         if not math.isfinite(best_fit.qof):
             raise ValueError("The selected model has a non-finite quality of fit.")
         if best_fit.qof < self.min_qof:
             return FittingResult(
+                data_type=self.data_type,
                 reason=f"Quality of fit {best_fit.qof:.4f} is below {self.min_qof:.4f}.",
                 peak=peak,
             )
         return FittingResult(
+            data_type=self.data_type,
             peak=peak,
             best_fit=best_fit,
             models=models,
@@ -932,9 +862,40 @@ class CoverageFitter(BaseFitter):
         return count_coverage_per_base(str(input_path))
 
     @classmethod
-    def prepare_peak_counts(cls, counts: dict[int, int]) -> dict[int, int]:
-        """Remove the low-coverage noise spike from candidate counts."""
-        return {value: count for value, count in counts.items() if value > 2}
+    def _apriori_manipulate_data(cls, counts: dict[int, int]) -> np.ndarray:
+        """Remove low coverage and observations above the 95th percentile.
+
+        Raises:
+            InsufficientDataPoints: If no usable observations remain.
+        """
+        candidate_counts = {
+            value: count for value, count in counts.items() if value > 2
+        }
+        data = _expand_peak_counts(candidate_counts, cls.data_type)
+        return data[data <= np.percentile(data, 95)]
+
+    @classmethod
+    def _constrain_peak_assumptions(
+        cls,
+        highest_peak: HighestPeak,
+        counts_peaks: dict[int, int],
+        mu: float,
+        stdv: float,
+    ) -> None:
+        """Reject extremely low coverage and warn when it is very low.
+
+        Raises:
+            ModelValuesOutOfBounds: If the coverage peak is below seven.
+        """
+        coverage_threshold = 7
+        if highest_peak.value < coverage_threshold:
+            raise ModelValuesOutOfBounds(
+                f"Data coverage is below the minimum threshold {coverage_threshold}. Please check the input data."
+            )
+        elif coverage_threshold <= highest_peak.value < 12:
+            logging.warning(
+                f"Data coverage is very low ({highest_peak.value}x). Please check the input data."
+            )
 
 
 class QualityFitter(BaseFitter):
@@ -951,9 +912,10 @@ class QualityFitter(BaseFitter):
         min_counts: int,
         min_qof: float,
         variant_type: str | None = None,
+        downsample: int | None = DEFAULT_DOWNSAMPLE,
     ) -> None:
         """Configure the fit and optional normalized variant-type selection."""
-        super().__init__(prior, peak_bounds, min_counts, min_qof)
+        super().__init__(prior, peak_bounds, min_counts, min_qof, downsample)
         self.variant_type = variant_type
 
     def read_counts(self, input_path: Path) -> dict:
@@ -961,18 +923,205 @@ class QualityFitter(BaseFitter):
         return count_variant_scores(str(input_path), self.variant_type)
 
     @classmethod
-    def prepare_peak_counts(cls, counts: dict[int, int]) -> dict[int, int]:
-        """Bin quality scores to locate candidate peaks."""
+    def _apriori_manipulate_data(cls, counts: dict[int, int]) -> np.ndarray:
+        """Bin quality scores and remove observations above the 95th percentile.
+
+        Raises:
+            InsufficientDataPoints: If no usable observations remain.
+        """
         binned = {}
         for score, count in counts.items():
             bin_start = int((score // 5) * 5)
             binned[bin_start] = binned.get(bin_start, 0) + count
         binned.pop(0, None)
-        return binned
+        data = _expand_peak_counts(binned, cls.data_type)
+        return data[data <= np.percentile(data, 95)]
+
+
+class FitterResultsWriter:
+    """Encapsulates YAML and optional plot output for one fitting result."""
+
+    def __init__(self, result: FittingResult, args: argparse.Namespace) -> None:
+        """Configure reporting from a fit result and parsed command-line arguments."""
+        self.result = result
+        self.args = args
+
+    def _plot_fitting_results(self) -> go.Figure | None:
+        """Plot count histograms and fitted density curves.
+
+        Returns:
+            The figure, or None if there are no filtered observations to plot.
+
+        Raises:
+            RuntimeError: If the fit result lacks the data needed for plotting.
+        """
+        results = self.result.models
+        counts = self.result.counts
+        filtered_counts = self.result.filtered_counts
+        if results is None or counts is None or filtered_counts is None:
+            raise RuntimeError("Fit result is missing the data needed for plotting.")
+
+        logging.info(f"Plotting fitting results for {self.result.data_type}...")
+        total_counts = sum(filtered_counts.values())
+        if total_counts == 0:
+            logging.warning(
+                f"No filtered data available to plot distributions for {self.result.data_type}."
+            )
+            return None
+
+        raw_keys = list(counts.keys())
+        raw_values = list(counts.values())
+        filtered_keys = list(filtered_counts.keys())
+        filtered_values = list(filtered_counts.values())
+        fig = go.Figure()
+
+        # 1. Raw counts (background reference)
+        fig.add_trace(
+            go.Bar(
+                x=raw_keys,
+                y=raw_values,
+                name="Raw Counts (Unfiltered)",
+                marker_color="rgba(169, 169, 169, 0.35)",
+                hovertemplate="Value: %{x}<br>Count: %{y}<extra></extra>",
+            )
+        )
+
+        # 2. Delimited counts used for fitting (foreground bars)
+        fig.add_trace(
+            go.Bar(
+                x=filtered_keys,
+                y=filtered_values,
+                name="Delimited Counts (Fitted)",
+                marker_color="rgba(100, 149, 237, 0.75)",
+                hovertemplate="Value: %{x}<br>Count: %{y}<extra></extra>",
+            )
+        )
+
+        # 3. Fitted probability density curves scaled to discrete integer bin counts (bin_width = 1)
+        x_min, x_max = min(filtered_keys), max(filtered_keys)
+        x_span = max(1, x_max - x_min)
+        pad = max(2, int(round(0.1 * x_span)))
+        plot_x_min = max(0, x_min - pad)
+        plot_x_max = x_max + pad
+        x = np.linspace(x_min, x_max, 500)
+
+        for i, (name, aic, distribution, params, qof) in enumerate(results):
+            y_scaled = distribution.pdf(x, *params) * total_counts
+            is_best = i == 0
+            fig.add_trace(
+                go.Scatter(
+                    x=x,
+                    y=y_scaled,
+                    mode="lines",
+                    name=f"{name} (AIC: {aic:.1f}, QoF: {qof:.3f})",
+                    line=dict(
+                        width=3 if is_best else 2, dash="solid" if is_best else "dash"
+                    ),
+                )
+            )
+
+        xaxis_label = (
+            "Quality Score" if self.result.data_type == "score" else "Coverage Depth"
+        )
+        fig.update_layout(
+            title=f"Genomic {self.result.data_type.capitalize()} Distribution & Model Fitting",
+            xaxis_title=xaxis_label,
+            yaxis_title="Summated Count",
+            xaxis=dict(range=[plot_x_min, plot_x_max]),
+            barmode="overlay",
+            template="plotly_white",
+            legend=dict(yanchor="top", y=0.99, xanchor="right", x=0.99),
+            hovermode="x unified",
+        )
+
+        if self.args.plot is not None:
+            out_path = Path(self.args.plot)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            fig.write_html(out_path)
+            logging.info(f"Saved {self.result.data_type} fit plot to {out_path}")
+        else:
+            fig.show()
+
+        return fig
+
+    def _make_filter_values(self, best_fit: BestFit) -> tuple[str, dict]:
+        """Return the selected model label and its integer-rounded PPF thresholds."""
+        logging.info(
+            f"Determining filter values for {self.result.data_type} using {best_fit.name}..."
+        )
+        model_name = (
+            best_fit.distribution
+            if isinstance(best_fit.distribution, str)
+            else best_fit.distribution.name
+        )
+        table = generate_ppf_table(
+            model_name, best_fit.params, self.args.p_values, num_digits=0
+        )
+        ppf_dict = dict(table.itertuples(index=False, name=None))
+        logging.info(f"Determined filter values for {self.result.data_type}: {ppf_dict}")
+        return best_fit.name, ppf_dict
+
+    def _write_filter_values_to_file(self, output: dict[str, object]) -> None:
+        """Write the fit or no-fit report to the configured YAML path."""
+        self.args.output.parent.mkdir(parents=True, exist_ok=True)
+        with self.args.output.open("w", encoding="utf-8") as file:
+            yaml.safe_dump(output, file, sort_keys=False)
+
+    def report(self) -> None:
+        """Write the result YAML and, for a successful fit, an optional HTML plot.
+
+        Raises:
+            RuntimeError: If an accepted result lacks required fit or plot data.
+        """
+        result = self.result
+        output: dict[str, object]
+        if result.reason is not None:
+            logging.warning("No %s fit: %s", self.args.mode, result.reason)
+            output = {"status": "no_fit", "reason": result.reason}
+        else:
+            if result.best_fit is None or result.peak is None:
+                raise RuntimeError("Fit result is missing its model or peak.")
+            model, table = self._make_filter_values(result.best_fit)
+            output = {
+                "status": "fit",
+                "model": model,
+                "ppf_table": table,
+                "peak": result.peak.value,
+                "qof": result.best_fit.qof,
+            }
+            if self.args.plot is not None:
+                self._plot_fitting_results()
+        self._write_filter_values_to_file(output)
+
+
+def parse_downsample(value: str) -> int | None:
+    """Parse a positive sample limit or a value disabling sampling.
+
+    Raises:
+        argparse.ArgumentTypeError: If the value is not a valid limit.
+    """
+    if value.lower() in ("none", "false"):
+        return None
+    try:
+        limit = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "downsample must be a positive integer, 'none', or 'false'"
+        ) from error
+    if limit < 1:
+        raise argparse.ArgumentTypeError("downsample must be a positive integer")
+    return limit
 
 
 def get_parser() -> argparse.ArgumentParser:
-    """ define a command-line argument parser for coverage and quality fitting """
+    """Build the command-line parser for the various supported types fitting:
+    - genomic coverage
+    - variant quality
+
+    Returns:
+        An argument parser containing the required coverage or quality subcommand,
+        input and output options, fitting controls, and optional prior constraints.
+    """
     parser = argparse.ArgumentParser(
         description="Fit one coverage or quality distribution."
     )
@@ -991,8 +1140,17 @@ def get_parser() -> argparse.ArgumentParser:
             type=Path,
             help=mode_to_msg[mode],
         )
-        subparser.add_argument("-o", "--output", type=Path, required=True)
-        subparser.add_argument("--plot", type=Path)
+        subparser.add_argument(
+            "-o", "--output",
+            type=Path,
+            required=True,
+            help="Path where to save the output."
+            )
+        subparser.add_argument(
+            "--plot",
+            type=Path,
+            help="Path where to save the plot."
+        )
         subparser.add_argument(
             "--p_values", type=parse_p_values, default=PPF_TABLE_DEFAULTS
         )
@@ -1007,6 +1165,15 @@ def get_parser() -> argparse.ArgumentParser:
             type=float,
             default=fitter_class.minimum_quality_of_fit,
             help="Minimum QoF in [0, 1]; default %(default)s is not calibrated.",
+        )
+        subparser.add_argument(
+            "--downsample",
+            type=parse_downsample,
+            default=DEFAULT_DOWNSAMPLE,
+            help=(
+                "Maximum observations to fit (default: %(default)s); "
+                "use 'none' or 'false' to disable."
+            ),
         )
         subparser.add_argument(
             "--prior", type=Path, help="YAML file containing a normal fit prior."
@@ -1047,93 +1214,86 @@ def get_parser() -> argparse.ArgumentParser:
                 help="Include only INFO/TYPE=ins or del records.",
             )
 
+
+        # Add internal attribute(s), not accessible via the CLI,
+        # which are modified in code
+        subparser.set_defaults(peak_bounds=None)
+
     return parser
 
 
-def main(arguments: list[str]) -> None:
-    """Fit one data type, writing a fit or an explicit no-fit result.
+def post_parse_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Perform post-processing and validation on parsed arguments.
 
-    Malformed inputs and unexpected fitting errors propagate to the caller.
+    This function should be called after parsing arguments with argparse.
+    It performs additional validation that cannot be expressed directly in the parser:
+    It modifies args.prior and  args.peak_bounds.
 
     Args:
-        arguments: Mode and command-line arguments, excluding the program name.
+        args: Parsed command-line arguments.
 
     Raises:
-        ValueError: If a prior or fitted result is invalid.
-        RuntimeError: If an accepted result lacks required fit data.
+        parser.error: If argument validation fails.
     """
-    parser = get_parser()
-    args = parser.parse_args(arguments)
     if args.min_counts < 1:
         parser.error("--min-counts must be positive")
     if not math.isfinite(args.min_qof) or not 0 <= args.min_qof <= 1:
         parser.error("--min-qof must be between 0 and 1")
     if (args.prior_mean is None) != (args.prior_std is None):
         parser.error("--prior-mean and --prior-std must be supplied together")
-    if args.prior is not None and args.prior_mean is not None:
+    if args.prior is not None and ( args.prior_mean is not None or args.prior_std is not None):
         parser.error("--prior cannot be combined with --prior-mean and --prior-std")
     if args.prior_sd is not None and (
         not math.isfinite(args.prior_sd) or args.prior_sd <= 0
     ):
         parser.error("--prior-sd must be finite and positive")
-    quantiles = (
+
+    quantiles: tuple[float, float] | None = (
         (args.prior_quantiles[0], args.prior_quantiles[1])
         if args.prior_quantiles is not None
         else None
     )
-    if quantiles is not None and not 0 < quantiles[0] < quantiles[1] < 1:
-        parser.error("--prior-quantiles must satisfy 0 < LOW < HIGH < 1")
-    if args.prior is not None:
-        prior = NormalPrior.from_prior_yaml_file(args.prior)
-    elif args.prior_mean is not None and args.prior_std is not None:
-        prior = NormalPrior("norm", args.prior_mean, args.prior_std)
-    else:
-        prior = None
-    if prior is None and (args.prior_sd is not None or quantiles is not None):
-        parser.error("prior bounds require --prior or --prior-mean and --prior-std")
-    peak_bounds = prior.peak_bounds(args.prior_sd or 1.0, quantiles) if prior else None
 
-    fitter_args = (prior, peak_bounds, args.min_counts, args.min_qof)
+    if quantiles is not None and not 0 < quantiles[0] < quantiles[1] < 1:
+        parser.error("--prior-quantiles must satisfy 0.0 < LOW < HIGH < 1.0")
+    elif args.prior is not None:
+        # priors defined in a YAML file
+        args.prior = NormalPrior.from_prior_yaml_file(args.prior)
+    elif args.prior_mean is not None and args.prior_std is not None:
+        # priors defined as mean +/- standard deviation
+        args.prior = NormalPrior("norm", args.prior_mean, args.prior_std)
+    
+    if args.prior is None and (args.prior_sd is not None or quantiles is not None):
+        msg = "--prior-quantiles requires --prior or --prior-mean/--prior-std"
+        parser.error(msg)
+        
+    # TODO 1.0 is a very small sd range...
+    args.peak_bounds = args.prior.peak_bounds(args.prior_sd or 1.0, quantiles) if args.prior else None
+
+
+def main(arguments: list[str]) -> None:
+    """Fit one data type and write a fit or explicit no-fit result.
+
+    Args:
+        arguments: Mode and command-line arguments, excluding the program name.
+
+    Raises:
+        SystemExit: If argument parsing or argument validation fails.
+        ValueError: If a prior or fitted result is invalid.
+        RuntimeError: If an accepted result lacks required fit data.
+    """
+    parser = get_parser()
+    args = parser.parse_args(arguments)
+    post_parse_args(parser, args)
+
+    fitter_args = (args.prior, args.peak_bounds, args.min_counts, args.min_qof)
+    kwargs = dict(downsample=args.downsample)
     if args.mode == "coverage":
-        fitter = CoverageFitter(*fitter_args)
+        fitter = CoverageFitter(*fitter_args, **kwargs)
     else:
-        fitter = QualityFitter(*fitter_args, variant_type=args.variant_type)
+        fitter = QualityFitter(*fitter_args, variant_type=args.variant_type, **kwargs)
     result = fitter.fit(args.input)
-    if result.reason is not None:
-        logging.warning("No %s fit: %s", args.mode, result.reason)
-        output = {"status": "no_fit", "reason": result.reason}
-    else:
-        if result.best_fit is None or result.peak is None:
-            raise RuntimeError("Fit result is missing its model or peak.")
-        model, table = make_filter_values(
-            result.best_fit, fitter.data_type, args.p_values
-        )
-        output = {
-            "status": "fit",
-            "model": model,
-            "ppf_table": table,
-            "peak": result.peak.value,
-            "qof": result.best_fit.qof,
-        }
-        if args.plot is not None:
-            if (
-                result.models is None
-                or result.counts is None
-                or result.filtered_counts is None
-            ):
-                raise RuntimeError(
-                    "Fit result is missing the data needed for plotting."
-                )
-            plot_fitting_results(
-                result.models,
-                result.counts,
-                result.filtered_counts,
-                fitter.data_type,
-                args.plot,
-            )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open("w", encoding="utf-8") as file:
-        yaml.safe_dump(output, file, sort_keys=False)
+    FitterResultsWriter(result, args).report()
 
 
 if __name__ == "__main__":
