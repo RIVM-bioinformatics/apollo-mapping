@@ -69,11 +69,15 @@ hatch env remove default
 
 ### Verify the setup
 
-Activate the Hatch environment first (`hatch shell`), then run this from the repository root:
+Activate the Hatch environment first (`hatch shell` or `hatch shell test`), then run this from the repository root:
 ```bash
 pytest tests/test_dag_dryrun.py
+pytest tests/test_workflow_rules.py
 ```
+
 The test performs Snakemake dry-runs and checks the expected DAG rules, confirming that the pipeline test setup is working.
+
+If you want the full test-suite to get executed (including all individual sub-workflows, rules and helper scripts), activate `hatch shell test` first.
 
 ### Why use hatch instead of conda?
 
@@ -208,7 +212,6 @@ The pipeline uses the following tools(NOT COMPLETE):
 4. [MultiQC](https://multiqc.info/) (Ewels, Magnusson, Lundin, & Käller, 2016) is used to summarize analysis results and quality assessments in a single report for dynamic visualization.
 5. [Kraken2](https://ccb.jhu.edu/software/kraken2/) and [Bracken](http://ccb.jhu.edu/software/bracken/) for species identification of potential contamination.
 6. [Freebayes](https://github.com/freebayes/freebayes) (Garrison & Marth, 2012) is used for variant calling   
-
 
 ## License
 This pipeline is licensed with a AGPL3 license. Detailed information can be found inside the 'LICENSE' file in this repository.

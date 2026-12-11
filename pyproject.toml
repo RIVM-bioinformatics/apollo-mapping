@@ -40,6 +40,16 @@ test = [
     "pytest-cov>=4.1.0",
     #"zstandard==0.19.0",  # SEE envs/apollo_mapping.yaml
     #"zstd==1.5.2",        # SEE envs/apollo_mapping.yaml
+
+    # needed for testing some of the scripts used in the rules
+    # TODO: these will move in the harmonisation project
+    # TODO: here we go again ... pinned versions != SSOT
+    "pyBigWig",
+    "scipy",
+    "plotly",
+    "pandas",
+    "pyyaml",
+
 ]
 dev = [
     { include-group = "test" },
