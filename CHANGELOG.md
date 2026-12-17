@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.8](https://github.com/RIVM-bioinformatics/apollo-mapping/compare/v0.4.7...v0.4.8) (2026-12-17)
+
+
+### Bug Fixes
+
+* add dependencies for pip installation ([488e0da](https://github.com/RIVM-bioinformatics/apollo-mapping/commit/488e0da296754976a59eaa3bca8e3b2f4f981f25))
+
 ## [0.4.7](https://github.com/RIVM-bioinformatics/apollo-mapping/compare/v0.4.6...v0.4.7) (2025-09-03)
 
 
