@@ -23,26 +23,45 @@ def apply_deeptool_rule_defaults(rule_obj:Rule) -> None:
     rule_obj.threads = config["threads"]["other"]
     rule_obj.resources = {"mem_gb": config["mem_gb"]["other"]}
 
-def get_filter_thresholds(wildcards, input:list) -> Dict[str,float]:
-    """ Read """
-    # sadly "input" is a list, so we need to explicitly rely on the order
-    # TODO for Sofie:   pitch in the "read" fitted data yamls,
-    #                   and check if data was fitted succesfully or not.
-    #                   If not, fallback to priors
-    vcf, fname_yaml_cov, fname_yaml_qual = input[0:3]
+def _read_yaml_mapping(path: str) -> dict:
+    with open(path, encoding="utf-8") as file:
+        document = YAML.safe_load(file)
+    if not isinstance(document, dict):
+        raise ValueError(f"Expected a YAML mapping in {path}")
+    return document
 
-    yaml_cov = YAML.safe_load(open(fname_yaml_cov))
-    yaml_qual = YAML.safe_load(open(fname_yaml_qual))
-    mapped_on = list(set(fname_yaml_cov.split("_")).intersection(['species','strain']))[0]
-    ppf_th_cov = config['filter_variants_'+mapped_on]
 
-    d = {
-        "min_QUAL": yaml_qual['ppf_table'][float(ppf_th_cov['min-ppf-QUAL'])],
-        "max_QUAL": yaml_qual['ppf_table'][float(ppf_th_cov['max-ppf-QUAL'])],
-        "min_DP": yaml_cov['ppf_table'][float(ppf_th_cov['min-ppf-DP'])],
-        "max_DP": yaml_cov['ppf_table'][float(ppf_th_cov['max-ppf-DP'])],
+def _select_ppf_table(fitted: dict, prior: dict, data_type: str) -> dict:
+    status = fitted.get("status")
+    if status == "fit":
+        table = fitted.get("ppf_table")
+    elif status == "no_fit":
+        table = prior.get("ppf_table")
+    else:
+        raise ValueError(f"Unexpected {data_type} fitting status: {status!r}")
+
+    if not isinstance(table, dict):
+        raise ValueError(f"Missing PPF table for {data_type} {status} result")
+    return table
+
+
+def get_filter_thresholds(wildcards, input) -> Dict[str, float]:
+    """Use fitted thresholds when available, otherwise use their prior tables."""
+    fitted_cov = _read_yaml_mapping(input.yaml_cov_fitted)
+    fitted_score = _read_yaml_mapping(input.yaml_score_fitted)
+    prior_cov = _read_yaml_mapping(input.yaml_cov_prior)
+    prior_score = _read_yaml_mapping(input.yaml_score_prior)
+
+    table_cov = _select_ppf_table(fitted_cov, prior_cov, "coverage")
+    table_score = _select_ppf_table(fitted_score, prior_score, "score")
+    ppf_thresholds = config["filter_variants_" + wildcards.ref_type]
+
+    return {
+        "min_QUAL": table_score[float(ppf_thresholds["min-ppf-QUAL"])],
+        "max_QUAL": table_score[float(ppf_thresholds["max-ppf-QUAL"])],
+        "min_DP": table_cov[float(ppf_thresholds["min-ppf-DP"])],
+        "max_DP": table_cov[float(ppf_thresholds["max-ppf-DP"])],
     }
-    return d
 
 
 def get_blacklist_bed(wildcards) -> str:
@@ -61,41 +80,61 @@ rule make_coverage_track:
     input:
         bam= rules.bam_bifurcate_accessions.output.bam_nuclear
     output:
-        bigwig=OUT + "/variants/coverage_tracks/{sample}.bw",
+        bigwig=OUT + "/variants/coverage_tracks/{ref_type}-{sample}.bw",
     message:
         "Generating coverage track for {wildcards.sample}."
     conda:
         CONDA_ENV_DEEPTOOLS
     log:
-        OUT + "/log/filter_variants/make_coverage_track_{sample}.log",
+        OUT + "/log/filter_variants/make_coverage_track_{ref_type}-{sample}.log",
     shell:
         """
         bamCoverage -b {input} -o {output} 2>&1>{log}
         """
 
-rule_name = "curve_fitting"
-rule curve_fitting:
+rule_name = "curve_fitting_coverage"
+rule curve_fitting_coverage:
     input:
-        vcf=rules.vcflib_breakmulti_wave.output.vcf,
         bigwig=rules.make_coverage_track.output.bigwig,
     output:
-        yaml_cov_qual_fitted=OUT + "/curve_fitting/fitted_ppf_table_{sample}.yaml",
-        plot_cov=OUT + "/curve_fitting/{sample}_model_fittings_coverage.html",
-        plot_qual=OUT + "/curve_fitting/{sample}_model_fittings_score.html",
+        yaml_cov_fitted=OUT + "/curve_fitting/fitted_ppf_table_{ref_type}-{sample}_coverage.yaml",
     message:
-        "Performing curve fitting on score and coverage values for {wildcards.sample}"
+        "Performing curve fitting on coverage values for {wildcards.sample}"
     conda:
         CONDA_ENV_CURVE_FITTING
     log:
-        OUT + "/curve_fitting/curve_fitting_{sample}.log",
+        OUT + "/curve_fitting/curve_fitting_coverage_{ref_type}-{sample}.log",
+    params:
+        plot_cov=OUT + "/curve_fitting/{ref_type}-{sample}_model_fittings_coverage.html",
     shell:
         """
         python workflow/scripts/curve_fitting.py \
-            -v {input.vcf} \
-            -b {input.bigwig} \
-            -o {output.yaml_cov_qual_fitted} \
-            --plot_cov {output.plot_cov} \
-            --plot_qual {output.plot_qual} \
+            coverage {input.bigwig} \
+            -o {output.yaml_cov_fitted} \
+            --plot {params.plot_cov} \
+            > {log} 2>&1
+        """
+
+rule_name = "curve_fitting_score"
+rule curve_fitting_score:
+    input:
+        vcf=rules.vcflib_breakmulti_wave.output.vcf,
+    output:
+        yaml_score_fitted=OUT + "/curve_fitting/fitted_ppf_table_{ref_type}-{sample}_score.yaml",
+    message:
+        "Performing curve fitting on score values for {wildcards.sample}"
+    conda:
+        CONDA_ENV_CURVE_FITTING
+    log:
+        OUT + "/curve_fitting/curve_fitting_score_{ref_type}-{sample}.log",
+    params:
+        plot_score=OUT + "/curve_fitting/{ref_type}-{sample}_model_fittings_score.html",
+    shell:
+        """
+        python workflow/scripts/curve_fitting.py \
+            quality {input.vcf} \
+            -o {output.yaml_score_fitted} \
+            --plot {params.plot_score} \
             > {log} 2>&1
         """
 
@@ -103,11 +142,10 @@ rule_name="filter_variants"
 rule filter_variants:
     input:
         vcf=rules.vcflib_breakmulti_wave.output.vcf,
-        # TODO: need to pitch in the real fitted data
-        ##yaml_cov_fitted=rules.curvefitting_on_coverage.output.yaml,
-        ##yaml_qual_fitted=rules.curvefitting_on_quality_score.output.yaml,
+        yaml_cov_fitted=rules.curve_fitting_coverage.output.yaml_cov_fitted,
+        yaml_score_fitted=rules.curve_fitting_score.output.yaml_score_fitted,
         yaml_cov_prior=rules.est_cov_distribution_specs.output,
-        yaml_qual_prior=rules.est_qual_distribution_specs.output,
+        yaml_score_prior=rules.est_qual_distribution_specs.output,
         bed=get_blacklist_bed,
     output:
         vcf=OUT + "/variants/filtered/{sample}_on_{ref_type}-labeled.vcf",
