@@ -1081,14 +1081,24 @@ class FitterResultsWriter:
         else:
             if result.best_fit is None or result.peak is None:
                 raise RuntimeError("Fit result is missing its model or peak.")
-            model, table = self._make_filter_values(result.best_fit)
+            model_name, table = self._make_filter_values(result.best_fit)
             output = {
                 "status": "fit",
-                "model": model,
+                "fit": {
+                    "model": model_name,
+                    "mean": round(float(result.best_fit.params[-2]),2),
+                    "stdv": round(float(result.best_fit.params[-1]),3),
+                    "qof": result.best_fit.qof,
+                },
                 "ppf_table": table,
                 "peak": result.peak.value,
-                "qof": result.best_fit.qof,
             }
+            if result.best_fit.distribution.shapes is None:
+                pass
+            else:
+                output["fit"]["additional_params"] = [
+                    round(float(param), 3) for param in result.best_fit.params[:-2]
+                ]
             if self.args.plot is not None:
                 self._plot_fitting_results()
         self._write_filter_values_to_file(output)
