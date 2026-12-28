@@ -310,7 +310,7 @@ rule est_qual_distribution_specs:
     input:
         OUT + "/simulated/data/{sample}_on_{ref_type}_filtered.vcf"
     output:
-        OUT + "/simulated/data/{sample}_on_{ref_type}_priors_QUAL.yaml"
+        yaml=OUT + "/simulated/data/{sample}_on_{ref_type}_priors_QUAL.yaml"
     log:
         OUT + "/log/simulated/{sample}-on-{ref_type}-" + rule_name + ".log"
     message:
@@ -373,7 +373,7 @@ rule est_cov_distribution_specs:
     input:
         rules.est_cov_bigwigtobedgraph.output.bedgraph
     output:
-        OUT + "/simulated/data/{sample}_on_{ref_type}_priors_COV.yaml"
+        yaml=OUT + "/simulated/data/{sample}_on_{ref_type}_priors_COV.yaml"
     log:
         OUT + "/log/simulated/{sample}-on-{ref_type}-" + rule_name + ".log"
     message:

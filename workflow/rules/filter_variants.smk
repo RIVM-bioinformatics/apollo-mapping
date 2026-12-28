@@ -144,8 +144,8 @@ rule filter_variants:
         vcf=rules.vcflib_breakmulti_wave.output.vcf,
         yaml_cov_fitted=rules.curve_fitting_coverage.output.yaml_cov_fitted,
         yaml_score_fitted=rules.curve_fitting_score.output.yaml_score_fitted,
-        yaml_cov_prior=rules.est_cov_distribution_specs.output,
-        yaml_score_prior=rules.est_qual_distribution_specs.output,
+        yaml_cov_prior=rules.est_cov_distribution_specs.output.yaml,
+        yaml_score_prior=rules.est_qual_distribution_specs.output.yaml,
         bed=get_blacklist_bed,
     output:
         vcf=OUT + "/variants/filtered/{sample}_on_{ref_type}-labeled.vcf",
