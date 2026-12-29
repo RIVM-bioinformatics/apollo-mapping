@@ -313,10 +313,9 @@ def test_main_uses_score_counts_for_score_plot(script, monkeypatch, tmp_path):
     ]
     assert yaml.safe_load(output.read_text()) == {
         "status": "fit",
-        "model": "normal",
+        "fit": {"model": "normal", "mean": 10.0, "stdv": 1.0, "qof": 1.0},
         "ppf_table": {0.5: 10},
         "peak": 30,
-        "qof": 1.0,
     }
 
 
@@ -971,7 +970,7 @@ def test_quality_cli_fits_normalized_snps(script, tmp_path):
     result = yaml.safe_load(output.read_text())
     assert result["status"] == "fit"
     assert 520 <= result["peak"] <= 680
-    assert result["qof"] >= 0.7
+    assert result["fit"]["qof"] >= 0.7
     assert set(result["ppf_table"]) == {0.5}
 
 
@@ -1233,7 +1232,7 @@ def test_coverage_fixture_cli_prior_and_quality_guards(
         assert "ppf_table" not in result
     else:
         assert result["peak"] == 61
-        assert result["qof"] >= 0.9
+        assert result["fit"]["qof"] >= 0.9
         assert set(result["ppf_table"]) == {0.5}
 
 
