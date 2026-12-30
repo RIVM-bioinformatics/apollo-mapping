@@ -9,6 +9,8 @@
 ### https://snakemake.readthedocs.io/en/stable/project_info/faq.html#my-shell-command-fails-with-with-errors-about-an-unbound-variable-what-s-wrong
 #####################################################################################################################
 
+set -euo pipefail
+
 # Import the positional arguments (specified in the Snakefile)
 INPUT_FILE="$1"
 OUTPUT_DIR="$2"
