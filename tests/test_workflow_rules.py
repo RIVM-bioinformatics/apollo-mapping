@@ -256,14 +256,14 @@ def make_mock_samplesheet(
 
 def _get_default_test_config() -> dict:
     """
-    Load `config/pipeline_parameters.yaml` from the repo root and inject
-    the mock `sample_sheet` and temporary `output_dir`.
+    Load workflow parameter files and inject the mock sample sheet and output.
     """
     params_file = Path("config/pipeline_parameters.yaml")
     if not params_file.exists():
         raise FileNotFoundError(f"Expected pipeline parameters file not found: {params_file.resolve()}")
 
-    cfg = load_configfile(params_file)
+    cfg = load_configfile(Path("config/tool_parameters.yaml"))
+    cfg.update(load_configfile(params_file))
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="snakemake_test_"))
     mock_sheet = make_mock_samplesheet(flavour="illumina_PE_empty", output_dir=tmp_dir)

@@ -1,7 +1,6 @@
 # This now calls variants with ploidy 2
 # Otherwise, it is not able to detect heterozygosity
 # Run this standard with ploidy 2? Or do another check prior to this to check heteroyzgysogity?
-#from numpy.f2py import rules
 
 rule freebayes:
     input:
@@ -17,10 +16,10 @@ rule freebayes:
     message:
         "Calling variants for {wildcards.sample} [mapped on ref_type'{wildcards.ref_type}']",
     params:
-        ploidy=config["freebayes"]["ploidy"],
-        haplotype_length=config["freebayes"]["haplotype_length"],
-        min_repeat_size=config["freebayes"]["min_repeat_size"],
-        min_repeat_entropy=config["freebayes"]["min_repeat_entropy"],
+        ploidy=config["call_variants"]["freebayes"]["ploidy"],
+        haplotype_length=config["call_variants"]["freebayes"]["haplotype_length"],
+        min_repeat_size=config["call_variants"]["freebayes"]["min_repeat_size"],
+        min_repeat_entropy=config["call_variants"]["freebayes"]["min_repeat_entropy"],
         # TODO: seriously consider to investigate the use of parameter -F in future effort for diploid SNP calling:
         #    -F --min-alternate-fraction N
         #               Require at least this fraction of observations supporting

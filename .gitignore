@@ -683,3 +683,8 @@ core.*
 config/sample_sheet.yaml
 config/user_parameters.yaml
 .java
+
+# Small, versioned inputs for isolated variant-filtering tests
+!tests/fixtures/modulescope/filter_variants/blacklist.bed
+!tests/fixtures/modulescope/filter_variants/reference.fa
+!tests/fixtures/modulescope/filter_variants/variants.vcf

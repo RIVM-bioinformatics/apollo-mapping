@@ -21,9 +21,9 @@ rule clean_fastq:
     log:
         OUT + "/log/clean_fastq/clean_fastq_{sample}.log",
     params:
-        mean_quality=config["mean_quality_threshold"],
-        window_size=config["window_size"],
-        min_length=config["min_read_length"],
+        mean_quality=config["clean_fastq"]["clean_fastq"]["mean_quality_threshold"],
+        window_size=config["clean_fastq"]["clean_fastq"]["window_size"],
+        min_length=config["clean_fastq"]["clean_fastq"]["minimum_length"],
     shell:
         """
 fastp --in1 {input.r1} \

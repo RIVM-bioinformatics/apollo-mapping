@@ -62,9 +62,10 @@ hatch env create
 hatch shell
 ```
 
-In case you have still/already an hatch environment (Environment `default` already exists), remove it first.
+In case you have still/already an hatch environment (Environment `default` and or `test` already exists), remove it first.
 ```bash
 hatch env remove default
+hatch env remove test
 ```
 
 ### Verify the setup
@@ -76,6 +77,21 @@ pytest tests/test_workflow_rules.py
 ```
 
 The test performs Snakemake dry-runs and checks the expected DAG rules, confirming that the pipeline test setup is working.
+
+Run the isolated variant-filtering module integration tests with:
+
+```bash
+pytest tests/workflow/modules/test_module_filter_variants.py
+```
+
+These tests start from a frozen VCF and distribution-fit YAMLs, exercise the
+filtering and selection rules and use their declared Conda environment. They
+also require Apollo's configured reference dataset for the multiclade blacklist
+case. By default they reuse the checkout's `.snakemake/conda` cache across test
+runs and local pipeline runs from the checkout. Set `APOLLO_MODULE_CONDA_PREFIX`
+to use a different cache, for example when the pipeline runs with a different
+working directory or `--prefix`. To run against tools already on `PATH` instead,
+explicitly set `APOLLO_MODULE_USE_CONDA=0`.
 
 If you want the full test-suite to get executed (including all individual sub-workflows, rules and helper scripts), activate `hatch shell test` first.
 
@@ -92,6 +108,24 @@ It's possible that conda installation will work, but due to increased usage of i
 * ```-i, --input``` Relative or absolute path to the input directory. It must contain all the raw reads (fastq) files for all samples to be processed (not in subfolders)
 * ```-o --output``` Relative or absolute path to the output directory. If none is given, an 'output' directory will be created in the current directory
           
+The read-cleaning options `--mean-quality-threshold`, `--window-size`, and
+`--minimum-length` use the supplied values when specified; otherwise they
+default to 28, 5, and 50 respectively. Their hierarchical aliases use the
+`--clean-fastq-clean-fastq-` prefix, replacing the former
+`--ithinkmultiqc-icannotfindthemptflag-` and `--map-clean-reads-picard-`
+prefixes. The shorter option names remain unchanged.
+
+Runs that generate an audit trail include `audit_trail/tool_parameters.yaml`
+under the output directory. It records the effective CLI-managed read-cleaning
+and variant-filtering settings, including defaults, without adding a duplicate
+copy to Snakemake's configuration.
+
+FreeBayes settings are configured under `call_variants.freebayes` in
+[`tool_parameters.yaml`](config/tool_parameters.yaml). The same settings apply
+to variant calling on both sample and simulated reads.
+
+For variant filtering, setting a PPF threshold option to `NA` disables only
+that lower or upper bound; other bounds remain active.
 
 ### The base command(s) to run this program. 
 ```
@@ -135,13 +169,14 @@ python3 apollo_mapping.py -i [dir/to/PE/fastq_files] -o [/path/to/output/locatio
 rootdatadir=$HOME/RIVM
 input=$rootdatadir/data-apollo-reference/test-fastq-input-cauris-clades
 output=$rootdatadir/output-cauris-clades-vanilla
-#input=$rootdatadir/data-apollo-reference/test-fastq-input-single-cauris
-#output=$rootdatadir/output-cauris-single-sample
+rootdatadir=$HOME/RIVM
+input=$rootdatadir/data-apollo-reference/test-fastq-input-single-cauris
+output=$rootdatadir/output-cauris-single-sample
+num_cores=$(expr $(nproc) - 2 )
 python3 apollo_mapping.py -i $input -o $output \
     --local --no-containers \
     --clg cauris --skip-kraken \
-    --snakemake-args "cores=1" "nodes=1" --dryrun
-
+    --snakemake-args "cores=$num_cores" "nodes=1" "overwrite_threads={'bwa_mem': $num_cores}" --dryrun
 
 # Example pipeline run based on testdata (on the RIVM cluster)
 

@@ -3,6 +3,11 @@
 # - specify all (hardcoded) non-default parameters here
 # - crucially important to state the default values for pipeline-entrypoint reconfigureable parameters here
 # - naming convention: module:rule:param_name
+clean_fastq:
+  clean_fastq:
+    mean_quality_threshold: 28
+    window_size: 5
+    minimum_length: 50
 map_clean_reads:
   bwa_mem:
     bases_per_batch: 100000000
@@ -17,19 +22,24 @@ map_clean_reads:
 identify_impurity_using_kraken:
   identify_impurity:
     kraken_db: '/mnt/db/apollo/kraken_db_apollo'
-freebayes:
-  # TODO: refactor to module:rule:param_name
-  ploidy: 2
-  haplotype_length: 3     #default value, cwz value is 0
-  min_repeat_size: 5      #default value, cwz value is 0
-  min_repeat_entropy: 1   #default value, cwz value is 0
-filter_variants_species:
-  min-ppf-QUAL: 0.001
-  max-ppf-QUAL: 0.999
-  min-ppf-DP: 0.001
-  max-ppf-DP: 0.999
-filter_variants_strain:
-  min-ppf-QUAL: 0.0005
-  max-ppf-QUAL: 0.9995
-  min-ppf-DP: 0.0005
-  max-ppf-DP: 0.9995
+call_variants:
+  freebayes:
+    ploidy: 2               # read considerations in rules/call_variants.smk
+    haplotype_length: 3     # default value, cwz value is 0
+    min_repeat_size: 5      # default value, cwz value is 0
+    min_repeat_entropy: 1   # default value, cwz value is 0
+filter_variants:
+  filter_variants_species:
+    min_ppf_QUAL_species: 0.001
+    max_ppf_QUAL_species: 0.999
+    min_ppf_DP_species: 0.001
+    max_ppf_DP_species: 0.999
+    omit_ppf_QUAL_species: false
+    omit_ppf_DP_species: false
+  filter_variants_strain:
+    min_ppf_QUAL_strain: 0.0005
+    max_ppf_QUAL_strain: 0.9995
+    min_ppf_DP_strain: 0.0005
+    max_ppf_DP_strain: 0.9995
+    omit_ppf_QUAL_strain: false
+    omit_ppf_DP_strain: false

@@ -11,6 +11,7 @@ Date: 07-04-2023
 
 # Python Imports
 from pathlib import Path
+from copy import deepcopy
 import yaml
 import argparse
 import os
@@ -423,7 +424,7 @@ class ApolloMapping(Pipeline):
         self._set_argument_choices()
         self._assign_juno_library_pipeline_input_arguments_to_named_group()
         self._add_arguments_reference_species_scope()
-        #self._add_arguments_tool_params()
+        self._add_arguments_tool_params()
         self._add_arguments_tool_params_hierarchicalconfigbased()
         self._add_arguments_tool_skipping()
         self._add_arguments_misc_help()
@@ -432,7 +433,7 @@ class ApolloMapping(Pipeline):
         self._move_help_to_custom_group()
 
     def _add_arguments_reference_species_scope(self) -> None:
-        """ """
+        """ Register arguments for changing reference species / cladegroup scope """
 
         _group = self.parser.add_argument_group('Arguments changing reference species scope')
         mutexcl_group = _group.add_mutually_exclusive_group()
@@ -572,64 +573,65 @@ class ApolloMapping(Pipeline):
 
 
     def _add_arguments_tool_params(self) -> None:
-        tool_argument_group = self.parser.add_argument_group('Arguments that overrule arguments for tools in rules')
+        """ Register arguments for changing tool parameters in the workflow
+        
+        Use this hook to register arguments directly into argparse.ArgumentParser:
 
-        tool_argument_group.add_argument(
-            "-mpt",
-            "--mean-quality-threshold",
-            type=int,
-            metavar="INT",
-            default=28,
-            # note: waarom
-            choices=range(20,41),
-            help="Phred score to be used as threshold for cleaning (filtering) fastq files.",
-        )
-        tool_argument_group.add_argument(
-            "-ws",
-            "--window-size",
-            type=int,
-            metavar="INT",
-            default=5,
-            help="Window size to use for cleaning (filtering) fastq files.",
-        )
-        tool_argument_group.add_argument(
-            "-ml",
-            "--minimum-length",
-            type=int,
-            metavar="INT",
-            default=50,
-            help="Minimum length for fastq reads to be kept after trimming.",
-        )
-
-    def _add_arguments_tool_params_hierarchicalconfigbased(self) -> None:
-        """ """
-        with self.smkp.tool_context("ithinkmultiqc", "icannotfindthemptflag"):
-            self.smkp.add_param(
-                "-mpt",
-                "--mean-quality-threshold",
-                type=int,
-                metavar="INT",
-                default=28,
-                help="Phred score to be used as threshold for cleaning (filtering) fastq files.",
-            )
-
-        with self.smkp.tool_context("map_clean_reads", "picard"):
-            self.smkp.add_param(
-                "-ws",
+            self.parser.add_argument(
                 "--window-size",
                 type=int,
                 metavar="INT",
                 default=5,
                 help="Window size to use for cleaning (filtering) fastq files.",
             )
-            self.smkp.add_param(
+
+
+        For complex parsers, this is not recommended. As an alternative,
+        use _add_arguments_tool_params_hierarchicalconfigbased() (see below)
+        """
+        pass
+
+    def _add_arguments_tool_params_hierarchicalconfigbased(self) -> None:
+        """ """
+        clean_defaults = TOOL_PARAMS_YAML["clean_fastq"]["clean_fastq"]
+        with self.smkp.tool_context("clean_fastq", "clean_fastq"):
+
+            clean_fastq_group = self.smkp.add_argument_group(
+                "Options that modify module clean_fastq",
+                "Options for fastq cleaning (rule clean_fastq).",
+            )
+
+            clean_fastq_group.add_param(
+                "-mpt",
+                "--mean-quality-threshold",
+                type=int,
+                metavar="INT",
+                default=clean_defaults["mean_quality_threshold"],
+                help="Phred score to be used as threshold for cleaning (filtering) fastq files.",
+            )
+            clean_fastq_group.add_param(
+                "-ws",
+                "--window-size",
+                type=int,
+                metavar="INT",
+                default=clean_defaults["window_size"],
+                help="Window size to use for cleaning (filtering) fastq files.",
+            )
+            clean_fastq_group.add_param(
                 "-ml",
                 "--minimum-length",
                 type=int,
                 metavar="INT",
-                default=50,
+                default=clean_defaults["minimum_length"],
                 help="Minimum length for fastq reads to be kept after trimming.",
             )
+
+
+
+        # PPF (Percent Point Function) table-derived thresholds for filtering variants
+        # TODO: BaseHierarchicalParser should get a add_argument_group method for
+        #       better organization of argument groups
+        #_group = self.smkp.parser.add_argument_group('Variant filtering thresholds')
 
         # !important! mind these must be mirrored from/in:
         #  - workflow/scripts/generate_ppf_table.py (estimate_freebayes_qual.est_qual_distribution_specs)
@@ -641,55 +643,90 @@ class ApolloMapping(Pipeline):
         SUPPORTED_PPF_TABLE_TH_MIN = tuple(SUPPORTED_PPF_TABLE_TH_MIN + [None])
         SUPPORTED_PPF_TABLE_TH_MAX = tuple(SUPPORTED_PPF_TABLE_TH_MAX + [None])
 
-        # TODO: add --omit-filter-QUAL-strain
-        # TODO: add --omit-filter-DP-strain
-        # TODO: add --omit-filter-QUAL-species
-        # TODO: add --omit-filter-DP-species
         # TODO: add --omit-filter-Blacklist-species
         # TODO: include mutually exclusive argument validation
-        # TODO: implement the use of these params in filter_variants.smk / rule filter_variants
+        # These parameters are transferred to the filter workflow configuration below.
 
-        # PPF
         for rule_name in ("filter_variants_species","filter_variants_strain"):
             with self.smkp.tool_context("filter_variants", rule_name):
-                DEFAULTS = TOOL_PARAMS_YAML[rule_name]
                 mappedon = rule_name.split("_")[-1]
+                mapped_on_group = self.smkp.add_argument_group(
+                    "Options that modify module filter_variants [" + mappedon + " scope]",
+                )
+                DEFAULTS = TOOL_PARAMS_YAML["filter_variants"][rule_name]
                 _snippet_ppf = "value from Percent Point Function (PPF) table derived from observed"
                 _snippet_info = "of mapping on '" + mappedon + "' [ default: %s ]."
 
-                self.smkp.add_param(
+                mapped_on_group.add_param(
                     "--min-ppf-QUAL-%s" % mappedon,
                     type=float_or_na,
                     metavar="0.0-1.0|NA",
-                    default=DEFAULTS['min-ppf-QUAL'],
+                    default=DEFAULTS[f'min_ppf_QUAL_{mappedon}'],
                     choices=SUPPORTED_PPF_TABLE_TH_MIN,
-                    help="Minimum "+_snippet_ppf+" QUAL score fit " + _snippet_info % DEFAULTS['min-ppf-QUAL'],
+                    help="Minimum "+_snippet_ppf+" QUAL score fit " + _snippet_info % DEFAULTS[f'min_ppf_QUAL_{mappedon}'],
                 )
-                self.smkp.add_param(
+                mapped_on_group.add_param(
                     "--max-ppf-QUAL-%s" % mappedon,
                     type=float_or_na,
                     metavar="0.0-1.0|NA",
-                    default=DEFAULTS['max-ppf-QUAL'],
+                    default=DEFAULTS[f'max_ppf_QUAL_{mappedon}'],
                     choices=SUPPORTED_PPF_TABLE_TH_MAX,
-                    help="Maximum "+_snippet_ppf+" QUAL score fit " + _snippet_info % DEFAULTS['max-ppf-QUAL'],
+                    help="Maximum "+_snippet_ppf+" QUAL score fit " + _snippet_info % DEFAULTS[f'max_ppf_QUAL_{mappedon}'],
                 )
 
-                self.smkp.add_param(
+                # Not sure at all if we'd want to offer this particular bypass logic to pipeline users ...
+                mapped_on_group.add_param(
+                    "--omit-ppf-QUAL-%s" % mappedon,
+                    "--filter-variants-filter-variants-%s-omit-ppf-QUAL-%s" % (mappedon, mappedon),
+                    action="store_true",
+                    dest="omit_ppf_QUAL_%s" % mappedon,
+                    default=DEFAULTS[f"omit_ppf_QUAL_{mappedon}"],
+                    help="Omit Percent Point Function (PPF) QUAL score filtering of mapping on '" + mappedon + "'",
+                )
+
+                mapped_on_group.add_param(
                     "--min-ppf-DP-%s" % mappedon,
                     type=float_or_na,
                     metavar="0.0-1.0|NA",
-                    default=DEFAULTS['min-ppf-DP'],
+                    default=DEFAULTS[f'min_ppf_DP_{mappedon}'],
                     choices=SUPPORTED_PPF_TABLE_TH_MIN,
-                    help="Minimum "+_snippet_ppf+" Coverage (DP) score fit " + _snippet_info % DEFAULTS['min-ppf-DP'],
+                    help="Minimum "+_snippet_ppf+" Coverage (DP) score fit " + _snippet_info % DEFAULTS[f'min_ppf_DP_{mappedon}'],
                 )
-                self.smkp.add_param(
+                mapped_on_group.add_param(
                     "--max-ppf-DP-%s" % mappedon,
                     type=float_or_na,
                     metavar="0.0-1.0|NA",
-                    default=DEFAULTS['max-ppf-DP'],
+                    default=DEFAULTS[f'max_ppf_DP_{mappedon}'],
                     choices=SUPPORTED_PPF_TABLE_TH_MAX,
-                    help="Maximum "+_snippet_ppf+" Coverage (DP) score fit " + _snippet_info % DEFAULTS['max-ppf-DP'],
+                    help="Maximum "+_snippet_ppf+" Coverage (DP) score fit " + _snippet_info % DEFAULTS[f'max_ppf_DP_{mappedon}'],
                 )
+
+                # Not sure at all if we'd want to offer this particular bypass logic to pipeline users ...
+                mapped_on_group.add_param(
+                    "--omit-ppf-DP-%s" % mappedon,
+                    "--filter-variants-filter-variants-%s-omit-ppf-DP-%s" % (mappedon, mappedon),
+                    action="store_true",
+                    dest="omit_ppf_DP_%s" % mappedon,
+                    default=DEFAULTS[f"omit_ppf_DP_{mappedon}"],
+                    help="Omit Percent Point Function (PPF) Coverage (DP) filtering of mapping on '" + mappedon + "'",
+                )
+
+        # Not sure at all if we'd want to offer these bypass logics to pipeline users ...
+        #with self.smkp.tool_context("filter_variants", rule_name):
+        #    self.smkp.add_param(
+        #        "--omit-ppf-QUAL-filtering",
+        #        action="store_true",
+        #        metavar="",
+        #        default=False,
+        #        help="Omit Percent Point Function (PPF) QUAL score filtering on mapping on either 'species' or 'strain'"
+        #    )
+        #    self.smkp.add_param(
+        #        "--omit-ppf-DP-filtering",
+        #        action="store_true",
+        #        metavar="",
+        #        default=False,
+        #        help="Omit Percent Point Function (PPF) Coverage (DP) score filtering on mapping on either 'species' or 'strain'"
+        #    )
 
 
     def _add_arguments_tool_skipping(self) -> None:
@@ -925,6 +962,21 @@ class ApolloMapping(Pipeline):
             ( 'trigger_multiclade_masking_workflow', 'custom_reference_fasta'),
         ]
 
+        # TODO: need to test for these mutually_exclusive combinations!
+        # --omit-ppf and explicitly specified arguments are mutually exclusive
+        _pfx1 = "filter_variants.filter_variants_species"
+        _pfx2 = "filter_variants.filter_variants_strain"
+        ppf_argparse_mutual_exclusive_pairs = [
+            ( 'omit_ppf_DP_species', 'max_ppf_DP_species' ),
+            ( 'omit_ppf_DP_species', 'min_ppf_DP_species' ),
+            ( 'omit_ppf_QUAL_species', 'max_ppf_QUAL_species' ),
+            ( 'omit_ppf_QUAL_species', 'min_ppf_QUAL_species' ),
+            ( 'omit_ppf_DP_strain', 'max_ppf_DP_strain' ),
+            ( 'omit_ppf_DP_strain', 'min_ppf_DP_strain' ),
+            ( 'omit_ppf_QUAL_strain', 'max_ppf_QUAL_strain' ),
+            ( 'omit_ppf_QUAL_strain', 'min_ppf_QUAL_strain' ),
+        ]
+
         # Namespace attributes both required when being used
         argparse_mutual_required_pairs = []
 
@@ -1128,14 +1180,10 @@ class ApolloMapping(Pipeline):
         self.trigger_multiclade_masking_workflow: Optional[bool] = args.__dict__['trigger_multiclade_masking_workflow']
         self.exterior_fasta: Optional[bool] = args.__dict__['custom_reference_fasta'] != None
 
-        # tool-specific parameter configuration (assigned here)
-        self.mean_quality_threshold: int = args.__dict__['ithinkmultiqc.icannotfindthemptflag.mean_quality_threshold']
-        self.window_size: int = args.__dict__['map_clean_reads.picard.window_size']
-        self.min_read_length: int = args.__dict__['map_clean_reads.picard.minimum_length']
-
         # update to attributes being added
         self._ADDED_ATTRIBUTES.symmetric_difference_update(dir(self))
         self._ADDED_ATTRIBUTES.difference_update(['_ADDED_ATTRIBUTES'])
+        self._parsed_args = args
         return args
 
     def setup(self) -> None:
@@ -1158,10 +1206,26 @@ class ApolloMapping(Pipeline):
         if self.clade_reference is not None:
             print(f"# Running pipeline for species '{self.forced_species}' with clade: {self.clade_reference}.")
 
+        self.prepare_apollo_workflow_config(self._parsed_args)
+
+    def prepare_apollo_workflow_config(self, args: argparse.Namespace) -> None:
+        """Prepare Apollo's workflow configuration after argument parsing.
+
+        Updates the instance's Snakemake configuration and user parameters
+        without discovering samples or running the workflow.
+        This separation lets isolated module tests reuse the same configuration
+        mapping as normal setup without performing full pipeline setup.
+
+        Args:
+            args: The namespace returned by this instance's ``_parse_args``.
+        """
         # load snakemake configuration from tool_parameters.yaml and pipeline_parameters.yaml
         for _yaml in ("config/tool_parameters.yaml","config/pipeline_parameters.yaml"):
-            params_dict = yaml.safe_load(open(Path(__file__).parent.joinpath(_yaml)))
+            with open(Path(__file__).parent.joinpath(_yaml), encoding="utf-8") as file:
+                params_dict = yaml.safe_load(file)
             self.snakemake_config.update(params_dict)
+
+        self._prepare_tool_specific_arguments(args)
 
         # TODO: consider placing all-pileline shared user_params in parental class
         self.user_parameters = {
@@ -1186,6 +1250,61 @@ class ApolloMapping(Pipeline):
                 self.user_parameters[attr] = int(getattr(self,attr))
             else:
                 self.user_parameters[attr] = str(getattr(self,attr))
+
+    def _prepare_tool_specific_arguments(self, args: argparse.Namespace) -> None:
+        """Translate parsed tool arguments after loading workflow defaults.
+
+        Applies tool and filter overrides and saves an independent audit snapshot.
+
+        #Harmonization: blueprint for how to handle tool-specific arguments consistently across pipelines
+
+        Args:
+            args: The namespace returned by this instance's ``_parse_args``.
+
+        Raises:
+            ValueError: If a filter option does not match the configuration.
+        """
+        workflow_options = getattr(args, "workflowparams", {})
+        clean_options = workflow_options.get("clean_fastq", {}).get("clean_fastq", {})
+        self.snakemake_config["clean_fastq"]["clean_fastq"].update(clean_options)
+
+        filter_options = workflow_options.get("filter_variants", {})
+        for ref_type in ("species", "strain"):
+            section = "filter_variants_" + ref_type
+            section_config = self.snakemake_config["filter_variants"][section]
+            for name, value in filter_options.get(section, {}).items():
+                suffix = "_" + ref_type
+                if not name.endswith(suffix):
+                    raise ValueError(f"Unexpected filter option: {name}")
+                if name not in section_config:
+                    raise ValueError(f"Unknown filter configuration key: {name}")
+                section_config[name] = value
+
+        self._tool_parameters_for_audit = deepcopy({
+            "clean_fastq": {
+                "clean_fastq": self.snakemake_config["clean_fastq"]["clean_fastq"],
+            },
+            "filter_variants": self.snakemake_config["filter_variants"],
+        })
+
+    def _generate_audit_trail(self) -> list[Path]:
+        """Add the effective managed tool parameters to Juno's audit trail.
+
+        #Harmonization: move to juno_library.core.Pipeline for consistent audit trail handling
+
+        Returns:
+            Paths to the existing audit files and the tool parameter snapshot.
+
+        Raises:
+            OSError: If the snapshot cannot be written.
+            yaml.YAMLError: If the snapshot cannot be serialized.
+        """
+        audit_files = super()._generate_audit_trail()
+        tool_parameters_file = self.path_to_audit / "tool_parameters.yaml"
+        with tool_parameters_file.open("w", encoding="utf-8") as file:
+            yaml.safe_dump(self._tool_parameters_for_audit, file)
+        audit_files.append(tool_parameters_file)
+        return audit_files
 
 
 if __name__ == "__main__":

@@ -45,7 +45,14 @@ def _select_ppf_table(fitted: dict, prior: dict, data_type: str) -> dict:
     return table
 
 
-def get_filter_thresholds(wildcards, input) -> Dict[str, float]:
+def _lookup_ppf_threshold(table: dict, probability: float | None) -> float | None:
+    """Look up a threshold, preserving None for a disabled bound."""
+    if probability is None:
+        return None
+    return table[float(probability)]
+
+
+def get_filter_thresholds(wildcards, input) -> Dict[str, float | None]:
     """Use fitted thresholds when available, otherwise use their prior tables."""
     fitted_cov = _read_yaml_mapping(input.yaml_cov_fitted)
     fitted_score = _read_yaml_mapping(input.yaml_score_fitted)
@@ -54,13 +61,22 @@ def get_filter_thresholds(wildcards, input) -> Dict[str, float]:
 
     table_cov = _select_ppf_table(fitted_cov, prior_cov, "coverage")
     table_score = _select_ppf_table(fitted_score, prior_score, "score")
-    ppf_thresholds = config["filter_variants_" + wildcards.ref_type]
+    ref_type = wildcards.ref_type
+    ppf_thresholds = config["filter_variants"]["filter_variants_" + ref_type]
 
     return {
-        "min_QUAL": table_score[float(ppf_thresholds["min-ppf-QUAL"])],
-        "max_QUAL": table_score[float(ppf_thresholds["max-ppf-QUAL"])],
-        "min_DP": table_cov[float(ppf_thresholds["min-ppf-DP"])],
-        "max_DP": table_cov[float(ppf_thresholds["max-ppf-DP"])],
+        "min_QUAL": _lookup_ppf_threshold(
+            table_score, ppf_thresholds["min_ppf_QUAL_" + ref_type]
+        ),
+        "max_QUAL": _lookup_ppf_threshold(
+            table_score, ppf_thresholds["max_ppf_QUAL_" + ref_type]
+        ),
+        "min_DP": _lookup_ppf_threshold(
+            table_cov, ppf_thresholds["min_ppf_DP_" + ref_type]
+        ),
+        "max_DP": _lookup_ppf_threshold(
+            table_cov, ppf_thresholds["max_ppf_DP_" + ref_type]
+        ),
     }
 
 
@@ -70,7 +86,7 @@ def get_blacklist_bed(wildcards) -> str:
 
     # TODO: make sure blacklist filename is DYNAMICALLY obtained
     #       At this moment there is only a single multispecies, so current hard-coded return will work just fine.
-    #       In rules.filter_variants.run it is checked (config["trigger_multiclade_masking_workflow"])
+    #       In filter_variants.py it is checked (config["trigger_multiclade_masking_workflow"])
     #       if the bedfile is being used or is silently omitted from usage.
     return f"{OUT}/reference/species/cauris-GCA_002759435.3-blacklist.bed"
 
@@ -139,7 +155,7 @@ rule curve_fitting_score:
         """
 
 rule_name="filter_variants"
-rule filter_variants:
+rule filter_variants_species:
     input:
         vcf=rules.vcflib_breakmulti_wave.output.vcf,
         yaml_cov_fitted=rules.curve_fitting_coverage.output.yaml_cov_fitted,
@@ -148,7 +164,7 @@ rule filter_variants:
         yaml_score_prior=rules.est_qual_distribution_specs.output.yaml,
         bed=get_blacklist_bed,
     output:
-        vcf=OUT + "/variants/filtered/{sample}_on_{ref_type}-labeled.vcf",
+        vcf=OUT + "/variants/filtered/{sample}_on_{ref_type,species}-labeled.vcf",
     conda:
         CONDA_ENV_BCF
     message:
@@ -159,11 +175,20 @@ rule filter_variants:
         # TODO: add skipping/stearing into apollo_mapping.py
         omit_qual_thresholding = config.get("omit_qual_thresholding",False),
         omit_cov_thresholding = config.get("omit_cov_thresholding",False),
+        omit_qual_thresholding_species = config["filter_variants"]["filter_variants_species"]["omit_ppf_QUAL_species"],
+        omit_cov_thresholding_species = config["filter_variants"]["filter_variants_species"]["omit_ppf_DP_species"],
+        omit_qual_thresholding_strain = config["filter_variants"]["filter_variants_strain"]["omit_ppf_QUAL_strain"],
+        omit_cov_thresholding_strain = config["filter_variants"]["filter_variants_strain"]["omit_ppf_DP_strain"],
+
         ths = get_filter_thresholds,
         # overtake parameter from config (which isn't known to script: directive
         trigger_multiclade_masking_workflow = str(config.get("trigger_multiclade_masking_workflow",False)),
     script:
         "../scripts/filter_variants.py"
+
+use rule filter_variants_species as filter_variants_strain with:
+    output:
+        vcf=OUT + "/variants/filtered/{sample}_on_{ref_type,strain}-labeled.vcf",
 
 rule_name="bcftools_simplify_fails"
 rule bcftools_simplify_fails:
